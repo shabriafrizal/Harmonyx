@@ -349,6 +349,21 @@ impl Config {
         }
     }
 
+    pub fn reorder_clip(&mut self, dragged_id: u64, target_id: u64) -> bool {
+        let (Some(from), Some(to)) = (
+            self.clips.iter().position(|c| c.id == dragged_id),
+            self.clips.iter().position(|c| c.id == target_id),
+        ) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        let item = self.clips.remove(from);
+        self.clips.insert(to, item);
+        true
+    }
+
     pub fn load_with_fallback(primary: &Path, legacy: &Path) -> Self {
         if primary.exists() {
             return Self::load_from_path(primary);
@@ -749,5 +764,29 @@ mod tests {
         assert_eq!(loaded.clips[0].name, "Airhorn");
         assert!(primary.exists(), "migrated config should be written to new Harmonyx path");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reorder_clip_forward_backward_and_noop() {
+        let mut cfg = Config::default();
+        for id in [1, 2, 3] {
+            cfg.clips.push(ClipEntry {
+                id,
+                name: format!("c{id}"),
+                ..ClipEntry::default()
+            });
+        }
+        let ids = |c: &Config| c.clips.iter().map(|x| x.id).collect::<Vec<_>>();
+
+        assert!(!cfg.reorder_clip(2, 2));
+        assert!(!cfg.reorder_clip(99, 1));
+        assert!(!cfg.reorder_clip(1, 99));
+        assert_eq!(ids(&cfg), vec![1, 2, 3]);
+
+        assert!(cfg.reorder_clip(1, 3));
+        assert_eq!(ids(&cfg), vec![2, 3, 1]);
+
+        assert!(cfg.reorder_clip(1, 2));
+        assert_eq!(ids(&cfg), vec![1, 2, 3]);
     }
 }

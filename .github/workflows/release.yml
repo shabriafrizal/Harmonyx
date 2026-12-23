@@ -142,6 +142,7 @@ jobs:
 
           ### Highlights in ${TAG}
           - **Harmonyx Rebrand & New Logo:** Rebranded binary, PE metadata, manifest, startup entry, config path (\`Documents/Harmonyx/harmonyx.ron\` with automatic migration from \`Documents/Harmony/harmony.ron\`), crisp cobalt-to-cyan waveform app/tray/EXE icon, and Yin-Yang README wordmark.
+          - **Drag-and-Drop Pad Reordering:** Replaced Move Up / Move Down buttons with live drag-and-drop directly on the sound pad grid (6-dot hover grip, floating glowing card, recessed drop slot, live neighbor shifting, and **Esc** to cancel).
           - **Visual Waveform Trim Editor:** Interactive **Edit Sound** modal with emerald **START** / amber **END** draggable handles, hatched cut-off regions, Start/Length/End pills, sample-accurate trimmed **Preview** (\`skip_duration\` / \`take_duration\`), sub-second ruler ticks, and **Cancel / Apply** confirmation flow.
           - **Zero-OpenGL Poppins UI (≤10 MB RAM target):** Pure-CPU \`winit\` + \`softbuffer\` + \`fontdue\` renderer with embedded **Poppins** fonts, pixel-exact centering, crisp vector icons, and floating Studio Audio Dock.
           - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks typing, supports 1–4 key combos, multiple shortcuts per clip/action, and live **Record Hotkey** modal.

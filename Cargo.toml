@@ -1,6 +1,6 @@
 [package]
 name = "harmonyx"
-version = "2.1.0"
+version = "2.2.0"
 authors = ["Axel Kappel <axel.e.kappel@gmail.com>"]
 edition = "2021"
 license = "Apache-2.0"

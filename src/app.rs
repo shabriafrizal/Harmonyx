@@ -152,7 +152,6 @@ enum HitAction {
     ResetClipVolume(u64),
     SetClipColor(u64, Option<[u8; 3]>),
     SetClipIcon(u64, String),
-    MoveClip(u64, isize),
     DeleteClip(u64),
     FocusTextField(TextField),
     QuitApp,
@@ -172,6 +171,20 @@ enum DragKind {
     TrimStart(u64, f64),
     TrimEnd(u64, f64),
     TrimPick(u64, f64),
+}
+
+#[derive(Clone, Debug)]
+struct PadDrag {
+    clip_id: u64,
+    press_x: f32,
+    press_y: f32,
+    grab_dx: f32,
+    grab_dy: f32,
+    card_w: f32,
+    card_h: f32,
+    active: bool,
+    changed: bool,
+    original_order: Vec<u64>,
 }
 
 fn format_time_precise(ms: u64) -> String {
@@ -280,6 +293,8 @@ pub struct HarmonyxApp {
     seek_drafts: HashMap<u64, f64>,
     hits: Vec<HitZone>,
     slider_zones: Vec<(DragKind, Rect, Rect)>,
+    pad_slots: Vec<(u64, Rect)>,
+    pad_drag: Option<PadDrag>,
     dropdown: Option<(DropdownKind, Rect)>,
     show_url_modal: bool,
     url_input: String,
@@ -359,6 +374,8 @@ impl HarmonyxApp {
             seek_drafts: HashMap::new(),
             hits: Vec::with_capacity(64),
             slider_zones: Vec::with_capacity(16),
+            pad_slots: Vec::with_capacity(16),
+            pad_drag: None,
             dropdown: None,
             show_url_modal: false,
             url_input: String::new(),
@@ -438,9 +455,25 @@ impl HarmonyxApp {
     }
 
     /// Destroys the OS window + framebuffer and trims memory so tray idle RAM stays tiny.
+    fn has_modal_open(&self) -> bool {
+        self.edit_clip_id.is_some()
+            || self.show_url_modal
+            || self.show_install_modal
+            || self.show_settings_modal
+            || self.capture_target.is_some()
+    }
+
+    fn set_cursor(&self, icon: winit::window::CursorIcon) {
+        if let Some(w) = &self.window {
+            w.set_cursor(icon);
+        }
+    }
+
     fn hide_to_tray(&mut self) {
         self.dropdown = None;
         self.active_drag = None;
+        self.pad_drag = None;
+        self.set_cursor(winit::window::CursorIcon::Default);
         self.surface = None;
         self.context = None;
         self.window = None;
@@ -1224,15 +1257,6 @@ impl HarmonyxApp {
                     c.icon = Some(icon);
                 }
             }
-            HitAction::MoveClip(id, delta) => {
-                if let Some(i) = self.config.clips.iter().position(|c| c.id == id) {
-                    let ni = i as isize + delta;
-                    if ni >= 0 && ni < self.config.clips.len() as isize {
-                        self.config.clips.swap(i, ni as usize);
-                        self.save_config();
-                    }
-                }
-            }
             HitAction::DeleteClip(id) => {
                 self.engine.stop_clip(id);
                 self.edit_backup = None;
@@ -1398,6 +1422,7 @@ impl HarmonyxApp {
                 let h = size.height as f32;
                 self.hits.clear();
                 self.slider_zones.clear();
+                self.pad_slots.clear();
                 let t = self.tokens;
                 let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
                 canvas.clear(t.bg_canvas);
@@ -1775,6 +1800,9 @@ impl HarmonyxApp {
         let prev_clip = c.clip;
         c.clip = prev_clip.intersect(area);
 
+        let dragging_id = self.pad_drag.as_ref().filter(|d| d.active).map(|d| d.clip_id);
+        let mut ghost_clip: Option<ClipEntry> = None;
+
         for (i, clip) in clips.iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
@@ -1784,7 +1812,23 @@ impl HarmonyxApp {
             if rect.bottom() < area.y || rect.y > area.bottom() {
                 continue;
             }
-            self.render_pad_card(c, rect, clip, snap.clips.get(&clip.id), t);
+            self.pad_slots.push((clip.id, rect));
+            if dragging_id == Some(clip.id) {
+                // Recessed placeholder slot while the card floats under the cursor.
+                c.fill_rounded_rect(rect, 12.0, t.accent_soft);
+                c.stroke_rounded_rect(rect, 12.0, 1.5, t.accent);
+                ghost_clip = Some(clip.clone());
+            } else {
+                self.render_pad_card(c, rect, clip, snap.clips.get(&clip.id), t, true, false);
+            }
+        }
+
+        if let (Some(drag), Some(clip)) = (self.pad_drag.clone(), ghost_clip) {
+            let gx = self.mouse_x - drag.grab_dx;
+            let gy = self.mouse_y - drag.grab_dy - 3.0;
+            let ghost_rect = Rect::new(gx, gy, drag.card_w, drag.card_h);
+            c.draw_soft_glow(ghost_rect, 12.0, t.accent.with_alpha(95), 10.0);
+            self.render_pad_card(c, ghost_rect, &clip, snap.clips.get(&clip.id), t, false, true);
         }
 
         c.clip = prev_clip;
@@ -1798,6 +1842,7 @@ impl HarmonyxApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_pad_card(
         &mut self,
         c: &mut Canvas<'_>,
@@ -1805,18 +1850,23 @@ impl HarmonyxApp {
         clip: &ClipEntry,
         state: Option<&crate::audio::ClipPlaybackState>,
         t: &ThemeTokens,
+        interactive: bool,
+        is_ghost: bool,
     ) {
         let status = state.map(|s| s.status).unwrap_or(ClipStatus::Stopped);
         let playing = status == ClipStatus::Playing;
         let paused = status == ClipStatus::Paused;
         let accent = clip.color.map(|[r, g, b]| Color::rgb(r, g, b)).unwrap_or(t.accent);
+        let hovered = interactive && rect.contains(self.mouse_x, self.mouse_y);
 
-        if playing {
+        if is_ghost {
+            c.fill_rounded_rect(rect, 12.0, t.bg_elevated);
+            c.stroke_rounded_rect(rect, 12.0, 1.8, t.accent);
+        } else if playing {
             c.draw_soft_glow(rect, 12.0, t.positive.with_alpha(95), 9.0);
             c.fill_rounded_rect(rect, 12.0, t.bg_surface.lerp(t.positive_soft, 0.35));
             c.stroke_rounded_rect(rect, 12.0, 1.5, t.positive);
         } else {
-            let hovered = rect.contains(self.mouse_x, self.mouse_y);
             c.fill_rounded_rect(rect, 12.0, if hovered { t.bg_elevated } else { t.bg_surface });
             let bd = if paused {
                 t.warning
@@ -1828,22 +1878,38 @@ impl HarmonyxApp {
             c.stroke_rounded_rect(rect, 12.0, 1.0, bd);
         }
 
+        // Subtle 6-dot drag grip cue on hover (or while dragging)
+        if (hovered && self.pad_drag.is_none()) || is_ghost {
+            let dot_col = if is_ghost { t.accent } else { t.border_strong };
+            let gx0 = rect.cx() - 8.0;
+            let gy0 = rect.y + 5.5;
+            for col in 0..3 {
+                for row in 0..2 {
+                    c.fill_circle(gx0 + col as f32 * 8.0, gy0 + row as f32 * 4.0, 1.25, dot_col);
+                }
+            }
+        }
+
         // Row 1: Play/Pause circle + colored vector icon + Title + Favorite Star
         let play_r = Rect::new(rect.x + 14.0, rect.y + 13.0, 38.0, 38.0);
         if playing {
             c.fill_circle(play_r.cx(), play_r.cy(), 19.0, t.positive);
             draw_icon(c, play_r.shrink(11.0), Icon::Pause, Color::rgb(0x06, 0x1A, 0x14));
         } else {
-            let ph = play_r.contains(self.mouse_x, self.mouse_y);
+            let ph = interactive && play_r.contains(self.mouse_x, self.mouse_y);
             c.fill_circle(play_r.cx(), play_r.cy(), 19.0, if ph { accent.with_alpha(50) } else { t.bg_control });
             c.stroke_circle(play_r.cx(), play_r.cy(), 18.5, 1.2, if ph { accent } else { t.border_strong });
             draw_icon(c, play_r.shrink(11.0), Icon::Play, if ph { accent } else { t.text_primary });
         }
-        self.hits.push(HitZone { rect: play_r, action: HitAction::PlayToggle(clip.id) });
+        if interactive {
+            self.hits.push(HitZone { rect: play_r, action: HitAction::PlayToggle(clip.id) });
+        }
 
         let star_r = Rect::new(rect.right() - 36.0, rect.y + 20.0, 24.0, 24.0);
         draw_icon(c, star_r.shrink(4.0), Icon::Star(clip.favorite), if clip.favorite { t.warning } else { t.text_secondary });
-        self.hits.push(HitZone { rect: star_r, action: HitAction::ToggleFavorite(clip.id) });
+        if interactive {
+            self.hits.push(HitZone { rect: star_r, action: HitAction::ToggleFavorite(clip.id) });
+        }
 
         let icon_r = Rect::new(play_r.right() + 10.0, play_r.cy() - 8.0, 16.0, 16.0);
         draw_icon(c, icon_r, clip_icon_from_id(clip.icon.as_deref().unwrap_or("wave")), if playing { t.positive } else { accent });
@@ -1902,35 +1968,45 @@ impl HarmonyxApp {
         if tr_e < 0.99 {
             c.fill_rect(Rect::new(wf_r.x + wf_r.w * tr_e, wf_r.y + 2.0, 2.0, wf_r.h - 4.0), t.warning);
         }
-        if playing || paused || wf_r.contains(self.mouse_x, self.mouse_y) {
+        if playing || paused || (interactive && wf_r.contains(self.mouse_x, self.mouse_y)) {
             let px = wf_r.x + wf_r.w * prog;
             c.fill_rect(Rect::new(px - 0.75, wf_r.y + 1.0, 1.5, wf_r.h - 2.0), t.text_primary);
         }
         self.fonts.draw_text_centered_y(c, rect.right() - 14.0 - tw, wf_r.cy(), &time_str, 11.0, false, if playing { t.text_primary } else { t.text_secondary });
 
-        let click_secs = (((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs)
-            .clamp(trim_s_secs, trim_e_secs);
-        self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r, wf_r));
-        self.hits.push(HitZone { rect: wf_r, action: HitAction::SeekClip(clip.id, click_secs) });
+        if interactive {
+            let click_secs = (((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs)
+                .clamp(trim_s_secs, trim_e_secs);
+            self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r, wf_r));
+            self.hits.push(HitZone { rect: wf_r, action: HitAction::SeekClip(clip.id, click_secs) });
+        }
 
         // Row 3: Hotkey keycap pills + Loop / Edit icons
         let bot_y = rect.bottom() - 36.0;
         let edit_r = Rect::new(rect.right() - 34.0, bot_y, 22.0, 22.0);
         draw_icon(c, edit_r.shrink(4.0), Icon::Edit, t.text_secondary);
-        self.hits.push(HitZone { rect: edit_r, action: HitAction::OpenEditModal(clip.id) });
+        if interactive {
+            self.hits.push(HitZone { rect: edit_r, action: HitAction::OpenEditModal(clip.id) });
+        }
 
         let loop_r = Rect::new(edit_r.x - 28.0, bot_y, 22.0, 22.0);
         draw_icon(c, loop_r.shrink(3.5), Icon::Loop, if clip.looped { t.positive } else { t.text_secondary });
-        self.hits.push(HitZone { rect: loop_r, action: HitAction::ToggleLoop(clip.id) });
+        if interactive {
+            self.hits.push(HitZone { rect: loop_r, action: HitAction::ToggleLoop(clip.id) });
+        }
 
         let mut right_icons_x = loop_r.x;
         if playing || paused {
             let st_r = Rect::new(right_icons_x - 24.0, bot_y, 22.0, 22.0);
             draw_icon(c, st_r.shrink(4.5), Icon::Stop, t.danger);
-            self.hits.push(HitZone { rect: st_r, action: HitAction::StopClip(clip.id) });
+            if interactive {
+                self.hits.push(HitZone { rect: st_r, action: HitAction::StopClip(clip.id) });
+            }
             let rs_r = Rect::new(st_r.x - 24.0, bot_y, 22.0, 22.0);
             draw_icon(c, rs_r.shrink(4.0), Icon::Restart, t.text_secondary);
-            self.hits.push(HitZone { rect: rs_r, action: HitAction::RestartClip(clip.id) });
+            if interactive {
+                self.hits.push(HitZone { rect: rs_r, action: HitAction::RestartClip(clip.id) });
+            }
             right_icons_x = rs_r.x;
         }
 
@@ -1948,17 +2024,21 @@ impl HarmonyxApp {
             self.fonts.draw_text_centered_y(c, kr.x + 8.0, kr.cy(), &label, 10.5, false, if conflict { t.danger } else { t.text_primary });
             let xr = Rect::new(kr.right() - 16.0, kr.cy() - 7.0, 14.0, 14.0);
             draw_icon(c, xr.shrink(3.5), Icon::Close, if conflict { t.danger } else { t.text_secondary });
-            self.hits.push(HitZone { rect: xr, action: HitAction::RemoveClipHotkey(clip.id, idx) });
+            if interactive {
+                self.hits.push(HitZone { rect: xr, action: HitAction::RemoveClipHotkey(clip.id, idx) });
+            }
             kx += kw + 6.0;
         }
 
         if kx + 48.0 <= right_icons_x {
             let plus_r = Rect::new(kx, bot_y + 1.0, 48.0, 21.0);
-            let ph = plus_r.contains(self.mouse_x, self.mouse_y);
+            let ph = interactive && plus_r.contains(self.mouse_x, self.mouse_y);
             c.fill_rounded_rect(plus_r, 5.0, if ph { t.accent_soft } else { Color::TRANSPARENT });
             c.stroke_rounded_rect(plus_r, 5.0, 1.0, if ph { t.accent } else { t.border_default });
             self.fonts.draw_text_centered(c, plus_r, "+ Key", 10.5, false, if ph { t.accent } else { t.text_secondary });
-            self.hits.push(HitZone { rect: plus_r, action: HitAction::AddClipHotkey(clip.id) });
+            if interactive {
+                self.hits.push(HitZone { rect: plus_r, action: HitAction::AddClipHotkey(clip.id) });
+            }
         }
     }
 
@@ -2392,9 +2472,7 @@ impl HarmonyxApp {
         // Footer divider & buttons (15px clear gap below Icon row; card.y + 484 .. +516)
         c.fill_rect(Rect::new(card.x + pad, card.y + 472.0, inner_w, 1.0), t.border_default);
         let footer_y = card.y + 484.0;
-        self.draw_button(c, Rect::new(card.x + pad, footer_y, 84.0, 32.0), "Move Up", false, false, HitAction::MoveClip(id, -1), t);
-        self.draw_button(c, Rect::new(card.x + pad + 92.0, footer_y, 94.0, 32.0), "Move Down", false, false, HitAction::MoveClip(id, 1), t);
-        self.draw_button(c, Rect::new(card.x + pad + 194.0, footer_y, 114.0, 32.0), "Remove Sound", false, true, HitAction::DeleteClip(id), t);
+        self.draw_button(c, Rect::new(card.x + pad, footer_y, 118.0, 32.0), "Remove Sound", false, true, HitAction::DeleteClip(id), t);
 
         let apply_r = Rect::new(card.right() - pad - 84.0, footer_y, 84.0, 32.0);
         let cancel_r = Rect::new(apply_r.x - 8.0 - 76.0, footer_y, 76.0, 32.0);
@@ -2654,6 +2732,28 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                 self.mouse_y = position.y as f32;
                 if self.active_drag.is_some() {
                     self.apply_drag(self.mouse_x);
+                } else if let Some(drag) = &mut self.pad_drag {
+                    let mut became_active = false;
+                    if !drag.active && (self.mouse_x - drag.press_x).hypot(self.mouse_y - drag.press_y) >= 6.0 {
+                        drag.active = true;
+                        became_active = true;
+                    }
+                    if drag.active {
+                        if let Some((other_id, _)) = self
+                            .pad_slots
+                            .iter()
+                            .find(|(id, r)| *id != drag.clip_id && r.contains(self.mouse_x, self.mouse_y))
+                            .copied()
+                        {
+                            if self.config.reorder_clip(drag.clip_id, other_id) {
+                                drag.changed = true;
+                            }
+                        }
+                    }
+                    if became_active {
+                        self.set_cursor(winit::window::CursorIcon::Grabbing);
+                    }
+                    self.request_redraw();
                 } else {
                     self.request_redraw();
                 }
@@ -2681,12 +2781,42 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                             self.dropdown = None;
                         }
                         self.execute_action(action);
+                    } else if !self.has_modal_open() && self.dropdown.is_none() {
+                        self.focused_field = TextField::None;
+                        if let Some((clip_id, rect)) = self
+                            .pad_slots
+                            .iter()
+                            .rev()
+                            .find(|(_, r)| r.contains(px, py))
+                            .copied()
+                        {
+                            self.pad_drag = Some(PadDrag {
+                                clip_id,
+                                press_x: px,
+                                press_y: py,
+                                grab_dx: px - rect.x,
+                                grab_dy: py - rect.y,
+                                card_w: rect.w,
+                                card_h: rect.h,
+                                active: false,
+                                changed: false,
+                                original_order: self.config.clips.iter().map(|c| c.id).collect(),
+                            });
+                        }
+                        self.request_redraw();
                     } else {
                         self.dropdown = None;
                         self.focused_field = TextField::None;
                         self.request_redraw();
                     }
                 } else {
+                    if let Some(drag) = self.pad_drag.take() {
+                        self.set_cursor(winit::window::CursorIcon::Default);
+                        if drag.active && drag.changed {
+                            self.save_config();
+                        }
+                        self.request_redraw();
+                    }
                     self.finish_drag();
                 }
             }
@@ -2732,7 +2862,18 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
 
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => {
-                        if self.dropdown.is_some() {
+                        if let Some(drag) = self.pad_drag.take() {
+                            self.set_cursor(winit::window::CursorIcon::Default);
+                            if drag.active {
+                                let order: HashMap<u64, usize> = drag
+                                    .original_order
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, id)| (*id, i))
+                                    .collect();
+                                self.config.clips.sort_by_key(|c| order.get(&c.id).copied().unwrap_or(usize::MAX));
+                            }
+                        } else if self.dropdown.is_some() {
                             self.dropdown = None;
                         } else if self.adding_category {
                             self.adding_category = false;
