@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package release asset and checksum
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag -or $tag -eq "main") { $tag = "dev" }
+          $asset = "Harmony-$tag-windows-x86_64.exe"
+          Copy-Item "target\release\harmony.exe" $asset
+          $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset" | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
+          "ASSET_NAME=$asset" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $lines = @(
+            "## Harmony $env:RELEASE_TAG",
+            "",
+            "A fast, low-idle-RAM native Rust software soundboard for Windows.",
+            "",
+            "### Highlights",
+            "- **Native Dark Studio GUI (eframe/egui):** Responsive card grid, search filter, inline clip rename, reorder controls, and drag-and-drop file import.",
+            "- **Global Hotkeys (Windows RegisterHotKey):** Per-clip Play, global Pause/Resume All, and global Stop All with click-to-record UI and duplicate-shortcut conflict detection.",
+            "- **Clip Seeking:** Interactive per-clip scrubber synced across primary and secondary outputs while playing, paused, or stopped.",
+            '- **ffmpeg Auto-Conversion:** Non-native formats (m4a, opus, webm, mp4, mkv, aac, wma, etc.) auto-convert in the background to seekable FLAC in `Documents/Harmony/cache/`.',
+            '- **yt-dlp / youtube-dl Integration:** Import audio directly from a URL (`--no-playlist`) into `Documents/Harmony/downloads/`.',
+            '- **System Tray, Windows Startup & Low Idle RAM:** Lazy dual-output audio playback (streams released when idle), 0 Hz idle GUI repainting, optional Start with Windows (`--minimized`), close-to-tray, and working-set trim on hide.',
+            '- **Config Migration:** Existing v0.1.4 `Documents/Harmony/harmony.ron` configs migrate automatically.',
+            "",
+            "### Verification",
+            'Built from source and unit-tested on `windows-latest` via GitHub Actions. Check `SHA256SUMS.txt` to verify the download.'
+          )
+          $lines -join "`n" | Out-File -FilePath "release_notes.md" -Encoding utf8
+          gh release create $env:RELEASE_TAG $env:ASSET_NAME SHA256SUMS.txt `
+            --title "Harmony $env:RELEASE_TAG" `
+            --notes-file release_notes.md

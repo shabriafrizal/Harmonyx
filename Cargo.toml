@@ -1,43 +1,46 @@
 [package]
 name = "harmony-rs"
-version = "0.1.4"
+version = "1.0.0"
 authors = ["Axel Kappel <axel.e.kappel@gmail.com>"]
-edition = "2018"
+edition = "2021"
 license = "Apache-2.0"
-description = "A software soundboard written in rust"
-repository = "https://github.com/Kl4rry/Harmony"
-homepage = "https://github.com/Kl4rry/Harmony"
+description = "A lightweight, low-idle-RAM software soundboard written in Rust"
+repository = "https://github.com/shabriafrizal/Harmonyx"
 
 [[bin]]
 name = "harmony"
 path = "src/main.rs"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
-#web-view = { git = "https://github.com/Boscop/web-view", features = ["edge"] }
-web-view = { version = "0.7.3", features = ["edge"] }
-ez_audio = "0.1.2"
-tokio = { version = "1.2.0", features = ["full"] }
-rdev = "0.4.6"
-directories = "3.0.1"
-serde = { version = "1.0.125", features = ["derive"] }
-ron = "0.6.4"
-single-instance = "0.1.2"
-msgbox = "0.6.0"
-tinyfiledialogs = "3.3.10"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+rodio = { version = "0.19", default-features = false, features = ["symphonia-all"] }
+global-hotkey = "0.6"
+tray-icon = "0.19"
+rfd = "0.15"
+directories = "5"
+serde = { version = "1", features = ["derive"] }
+ron = "0.8"
+single-instance = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
-[build-dependencies]
-base64 = "0.13.0"
-regex = "1.4.2"
-html-minifier = "3.0.8"
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
-winres = "0.1.11"
-winapi = "0.3.9"
+winres = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+strip = true
 
 [package.metadata.winres]
 OriginalFilename = "Harmony.exe"
-FileDescription = "Harmony"
-LegalCopyright = "Copyright © 2021 Axel Kappel"
+FileDescription = "Harmony Soundboard"
+LegalCopyright = "Copyright © 2021-2026 Harmony contributors"
 ProductName = "Harmony"

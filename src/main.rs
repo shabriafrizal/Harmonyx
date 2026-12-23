@@ -1,251 +1,228 @@
-#![feature(panic_info_message)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use directories::*;
-use ez_audio::*;
+mod audio;
+mod config;
+mod hotkeys;
+mod media;
+mod startup;
+mod ui;
+
+use audio::AudioEngine;
+use config::{config_path, Config};
+use eframe::egui::{self, ViewportBuilder, ViewportCommand};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
+use hotkeys::{HotkeyAction, HotkeyRegistry};
 use single_instance::SingleInstance;
-use std::panic;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use web_view::*;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use ui::{HarmonyApp, SharedBridgeState};
 
-mod audio_clip;
-mod player;
-use player::*;
-mod serialization;
-use serialization::*;
+fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let bytes = include_bytes!("../res/logo.png");
+    let img = image::load_from_memory(bytes).ok()?.resize_exact(
+        64,
+        64,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
 
-#[tokio::main]
-async fn main() {
-    panic::set_hook(Box::new(|panic_info| {
-        println!("{:?}", panic_info);
-        if let Some(message) = panic_info.message() {
-            let _ = msgbox::create(
-                "Error",
-                &format!("panic occurred: {:?}", message),
-                msgbox::IconType::Error,
-            );
+fn spawn_event_bridge(
+    ctx: egui::Context,
+    engine: AudioEngine,
+    bridge: Arc<SharedBridgeState>,
+    show_id: tray_icon::menu::MenuId,
+    pause_id: tray_icon::menu::MenuId,
+    stop_id: tray_icon::menu::MenuId,
+    quit_id: tray_icon::menu::MenuId,
+) {
+    let hk_rx = GlobalHotKeyEvent::receiver().clone();
+    let tray_rx = TrayIconEvent::receiver().clone();
+    let menu_rx = MenuEvent::receiver().clone();
+
+    let toggle_window = |ctx: &egui::Context, bridge: &SharedBridgeState| {
+        let now_visible = !bridge.window_visible.load(Ordering::Relaxed);
+        bridge.window_visible.store(now_visible, Ordering::Relaxed);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(now_visible));
+        if now_visible {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         } else {
-            let _ = msgbox::create(
-                "Error",
-                &format!("panic occurred: {:?}", panic_info.message()),
-                msgbox::IconType::Error,
-            );
+            startup::trim_working_set();
         }
-    }));
+        ctx.request_repaint();
+    };
 
-    let instance = SingleInstance::new("Harmony").unwrap();
+    let _ = std::thread::Builder::new()
+        .name("harmony-events".into())
+        .spawn(move || loop {
+            if bridge.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            while let Ok(event) = hk_rx.try_recv() {
+                if event.state != HotKeyState::Pressed {
+                    continue;
+                }
+                let action = bridge
+                    .hotkey_map
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&event.id).copied());
+                match action {
+                    Some(HotkeyAction::PlayClip(clip_id)) => {
+                        let target = bridge
+                            .clip_lookup
+                            .read()
+                            .ok()
+                            .and_then(|m| m.get(&clip_id).cloned());
+                        if let Some((path, dur)) = target {
+                            engine.play_or_restart(clip_id, path, dur);
+                        }
+                    }
+                    Some(HotkeyAction::PauseResumeAll) => engine.toggle_pause_all(),
+                    Some(HotkeyAction::StopAll) => engine.stop_all(),
+                    None => {}
+                }
+                if bridge.window_visible.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                }
+            }
+
+            while let Ok(event) = tray_rx.try_recv() {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = event
+                {
+                    toggle_window(&ctx, &bridge);
+                }
+            }
+
+            while let Ok(event) = menu_rx.try_recv() {
+                if event.id == show_id {
+                    toggle_window(&ctx, &bridge);
+                } else if event.id == pause_id {
+                    engine.toggle_pause_all();
+                    if bridge.window_visible.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                } else if event.id == stop_id {
+                    engine.stop_all();
+                    if bridge.window_visible.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                } else if event.id == quit_id {
+                    bridge.shutdown.store(true, Ordering::Relaxed);
+                    engine.shutdown();
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(25));
+        });
+}
+
+fn main() -> eframe::Result<()> {
+    let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
+
+    let Ok(instance) = SingleInstance::new("Harmony") else {
+        return Ok(());
+    };
     if !instance.is_single() {
-        return;
+        return Ok(());
     }
 
-    let context = tokio::spawn(async move { Context::new().unwrap() })
-        .await
-        .unwrap();
+    let config = Config::load_from_path(&config_path());
+    let start_hidden = start_minimized_arg || config.settings.start_minimized;
 
-    let player = Arc::new(RwLock::new(Player::new()));
+    let engine = AudioEngine::new(
+        config.primary_device.clone(),
+        config.secondary_device.clone(),
+        config.volume,
+        config.muted,
+    );
 
-    let browsing = Arc::new(AtomicBool::new(false));
-
-    let devices: Arc<RwLock<Vec<Device>>> =
-        Arc::new(RwLock::new(vec![default_output_device(context.clone())]));
-
-    let mut temp: Vec<Device> = output_devices(context.clone()).collect();
-    devices.write().unwrap().append(&mut temp);
-    let mut primary_device_index: usize = 0;
-    let mut secondary_device_index: usize = 0;
-
-    let ser: Option<Arc<Mutex<Serializer>>> = None;
-
-    let html_content = include_str!(concat!(env!("OUT_DIR"), "/html_content.html"));
-    //println!("{}", include_str!(concat!(env!("OUT_DIR"), "/print")));
-    let window = WebViewBuilder::new()
-        .title("Harmony")
-        .content(Content::Html(html_content))
-        .size(1280, 720)
-        .min_size(640, 400)
-        .resizable(true)
-        .user_data(ser)
-        .invoke_handler(|webview, arg| {
-            let args: Vec<&str> = arg.split_whitespace().collect();
-
-            #[allow(unused_must_use)]
-            match args[0] {
-                "exit" => {
-                    webview.exit();
-                }
-                "browse" => {
-                    let local_handle = webview.handle();
-                    let local_browsing = browsing.clone();
-                    let local_context = context.clone();
-                    let local_devices = devices.clone();
-                    let local_player = player.clone();
-
-                    tokio::spawn(async move {
-                        if !local_browsing.swap(true, Ordering::Relaxed) {
-                            if let Some(files) = tinyfiledialogs::open_file_dialog_multi(
-                                "Select audio files",
-                                "",
-                                Some((
-                                    &["*.wav", "*.mp3", "*.flac", "*.ogg"],
-                                    r#"*.wav, *.mp3", *.flac, *.ogg"#,
-                                )),
-                            ) {
-                                let mut guard = local_player.write().unwrap();
-                                for file in files {
-                                    guard.load_sound(
-                                        &file,
-                                        local_handle.clone(),
-                                        local_context.clone(),
-                                        local_devices.clone(),
-                                        (primary_device_index, secondary_device_index),
-                                    );
-                                }
-                            }
-                            local_browsing.store(false, Ordering::Relaxed);
-                        }
-                    });
-                }
-                "remove" => {
-                    let index: usize = args[1].parse().unwrap();
-                    player
-                        .write()
-                        .unwrap()
-                        .remove(index, webview.user_data().as_ref().unwrap().clone());
-                }
-                "play_pause" => {
-                    let index: usize = args[1].parse().unwrap();
-                    let guard = player.read().unwrap();
-                    if guard.is_playing(index) {
-                        guard.stop(index);
-                        webview.eval(&format!(r#"set_icon({}, "play-icon")"#, index));
-                    } else {
-                        guard.play(index);
-                        webview.eval(&format!(r#"set_icon({}, "pause-icon")"#, index));
-                    }
-                }
-                "restart" => {
-                    let index: usize = args[1].parse().unwrap();
-                    player.read().unwrap().restart(index);
-                    webview.eval(&format!(r#"set_icon({}, "pause-icon")"#, index));
-                }
-                "update_device_list" => {
-                    let mut list = String::from(r#"["Default""#);
-                    let mut skip = true;
-                    for device in devices.read().unwrap().iter() {
-                        if skip {
-                            skip = false;
-                            continue;
-                        }
-                        list.push_str(&format!(r#","{}""#, device.name()));
-                    }
-                    list.push(']');
-
-                    webview.eval(&format!("set_device_list({})", list));
-                }
-                "select_primary" => {
-                    let index: usize = args[1].parse().unwrap();
-                    let devices = &*devices.read().unwrap();
-
-                    let guard = player.read().unwrap();
-                    guard.set_primary_device(&devices[index]);
-                    primary_device_index = index;
-                    guard.stop_all();
-
-                    let mut lock = webview.user_data().as_ref().unwrap().lock().unwrap();
-                    lock.config.device.0 = index;
-                    lock.save();
-                }
-                "select_secondary" => {
-                    let index: usize = args[1].parse().unwrap();
-                    let devices = &*devices.read().unwrap();
-
-                    let guard = player.read().unwrap();
-                    guard.set_secondary_device(&devices[index]);
-                    secondary_device_index = index;
-                    guard.stop_all();
-
-                    let mut lock = webview.user_data().as_ref().unwrap().lock().unwrap();
-                    lock.config.device.1 = index;
-                    lock.save();
-                }
-                "set_volume" => {
-                    let volume_primary: f32 = args[1].parse().unwrap();
-                    let volume_secondary: f32 = args[2].parse().unwrap();
-
-                    player
-                        .read()
-                        .unwrap()
-                        .set_volume(volume_primary, volume_secondary);
-
-                    let mut lock = webview.user_data().as_ref().unwrap().lock().unwrap();
-                    lock.config.volume = (volume_primary, volume_secondary);
-                    lock.save();
-                }
-                "ready" => {
-                    let local_handle = webview.handle();
-                    let local_context = context.clone();
-                    let local_devices = devices.clone();
-                    let local_player = player.clone();
-
-                    tokio::spawn(async move {
-                        let user_dirs = UserDirs::new().expect("unable to find user directory");
-                        let mut path = user_dirs
-                            .document_dir()
-                            .expect("unable to find document directory")
-                            .to_path_buf();
-                        path.push("Harmony");
-                        if !path.is_dir() {
-                            std::fs::create_dir(&path).expect("unable to create config directory");
-                        }
-                        path.push("harmony.ron");
-
-                        local_handle.dispatch(move |webview| {
-                            let de = Deserializer::load(&path);
-                            *webview.user_data_mut() = Some(Arc::new(Mutex::new(Serializer::new(
-                                &path,
-                                de.config.volume,
-                                de.config.device,
-                            ))));
-
-                            webview.eval(&format!(
-                                "update_volume({},{});",
-                                de.config.volume.0, de.config.volume.1
-                            ));
-                            webview.eval(&format!(
-                                "update_device({},{});",
-                                de.config.device.0, de.config.device.1
-                            ));
-
-                            let mut player_guard = local_player.write().unwrap();
-                            {
-                                let devices_guard = &*local_devices.read().unwrap();
-                                player_guard.set_primary_device(&devices_guard[de.config.device.0]);
-                                player_guard.set_secondary_device(&devices_guard[de.config.device.1]);
-                            }
-
-                            for clip in de.config.clips.iter() {
-                                player_guard.load_sound(
-                                    &clip.path,
-                                    webview.handle(),
-                                    local_context.clone(),
-                                    local_devices.clone(),
-                                    (primary_device_index, secondary_device_index),
-                                );
-                            }
-
-                            Ok(())
-                        });
-                    });
-                }
-                _ => println!("{}", arg),
-            }
-            Ok(())
+    let icon_rgba = load_app_icon_rgba();
+    let viewport_icon = icon_rgba.as_ref().map(|(rgba, w, h)| {
+        Arc::new(egui::IconData {
+            rgba: rgba.clone(),
+            width: *w,
+            height: *h,
         })
-        .build()
-        .unwrap();
+    });
 
-    let _ = window.run();
+    let mut viewport = ViewportBuilder::default()
+        .with_title("Harmony")
+        .with_inner_size([1120.0, 680.0])
+        .with_min_inner_size([720.0, 460.0])
+        .with_visible(!start_hidden);
+    if let Some(icon) = viewport_icon {
+        viewport = viewport.with_icon(icon);
+    }
 
-    player.read().unwrap().stop_all();
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    let tray_icon_rgba = icon_rgba;
+
+    eframe::run_native(
+        "Harmony",
+        options,
+        Box::new(move |cc| {
+            let (hotkeys, hk_warn) = HotkeyRegistry::new();
+
+            let tray_menu = Menu::new();
+            let show_item = MenuItem::new("Show / Hide", true, None);
+            let pause_item = MenuItem::new("Pause / Resume", true, None);
+            let stop_item = MenuItem::new("Stop All", true, None);
+            let quit_item = MenuItem::new("Quit Harmony", true, None);
+            let _ = tray_menu.append(&show_item);
+            let _ = tray_menu.append(&PredefinedMenuItem::separator());
+            let _ = tray_menu.append(&pause_item);
+            let _ = tray_menu.append(&stop_item);
+            let _ = tray_menu.append(&PredefinedMenuItem::separator());
+            let _ = tray_menu.append(&quit_item);
+
+            let tray_icon = (|| {
+                let (rgba, w, h) = tray_icon_rgba?;
+                let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
+                TrayIconBuilder::new()
+                    .with_menu(Box::new(tray_menu))
+                    .with_tooltip("Harmony Soundboard")
+                    .with_icon(icon)
+                    .build()
+                    .ok()
+            })();
+
+            let bridge = Arc::new(SharedBridgeState::new(!start_hidden));
+            spawn_event_bridge(
+                cc.egui_ctx.clone(),
+                engine.clone(),
+                Arc::clone(&bridge),
+                show_item.id().clone(),
+                pause_item.id().clone(),
+                stop_item.id().clone(),
+                quit_item.id().clone(),
+            );
+
+            if start_hidden {
+                startup::trim_working_set();
+            }
+
+            Ok(Box::new(HarmonyApp::new(
+                cc, config, engine, hotkeys, bridge, tray_icon, hk_warn,
+            )))
+        }),
+    )
 }
