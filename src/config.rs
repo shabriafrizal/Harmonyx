@@ -90,14 +90,6 @@ impl ClipEntry {
         (start, end)
     }
 
-    pub fn is_trimmed(&self) -> bool {
-        if self.duration_ms == 0 {
-            return false;
-        }
-        let (s, e) = self.effective_trim_ms();
-        s > 50 || e + 50 < self.duration_ms
-    }
-
     pub fn add_hotkey(&mut self, spec: &str) -> bool {
         let trimmed = spec.trim();
         if trimmed.is_empty() || self.hotkeys.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {

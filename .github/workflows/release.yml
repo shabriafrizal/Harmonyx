@@ -141,12 +141,12 @@ jobs:
           A fast, low-idle-RAM native Rust software soundboard.
 
           ### Highlights in ${TAG}
-          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks or swallows your normal typing, supports arbitrary 1–4 key combinations (\`Ctrl+Shift+1\`, \`Alt+Q+W\`, \`Numpad5\`, \`F13\`), **multiple shortcuts per clip/global action**, stuck-key pruning via \`GetAsyncKeyState\`, rising-edge longest-match triggering, and a live **Record Hotkey** modal.
-          - **Astryx-Inspired Semantic UI & 5 Themes:** Clean left sidebar navigation rail (\`All Sounds\`, \`Favorites\`, \`Categories\`), spacious sound cards, search across titles & shortcuts, \`Overlap\` / \`Single\` toggle, and 5 switchable themes (\`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, \`Warm Stone\`).
-          - **Waveform Preview & Clip Customization:** 48-bin waveform seek bar with hover timestamp and trim markers, per-clip volume (0–200%), start/end trim range, loop toggle, 8 accent colors, 9 vector icons, and profile export/import (merge or replace).
-          - **One-Click \`ffmpeg\` & \`yt-dlp\` Installer:** Top-bar **Install Tools** button (with explicit confirmation modal), **Install Both** in Settings, and **Install Missing** in Import URL — strictly using official Microsoft WinGet (\`--source winget\`).
-          - **Low Idle RAM & System Tray:** Lazy dual-output audio playback (streams released when idle), 0 Hz idle GUI repainting, optional Start with Windows (\`--minimized\`), close-to-tray, and automatic config migration from v0.1.4 / v1.0 / v1.1.
-          - **Windows Security Hardening & Provenance:** UAC \`asInvoker\` + Win10/11 + \`PerMonitorV2\` DPI manifest (\`app.manifest\`), complete PE version metadata, native \`ShellExecuteW\` (no \`cmd.exe\` spawning), standard \`SetProcessWorkingSetSize\`, \`SHA256SUMS.txt\`, and GitHub SLSA build provenance attestations.
+          - **Reinvented Zero-OpenGL Poppins UI (≤10 MB RAM target):** Replaced \`eframe\`/\`egui\`/OpenGL with a pure-CPU \`winit\` + \`softbuffer\` + \`fontdue\` renderer using embedded **Poppins** fonts, crisp anti-aliased vector icons, left sidebar navigation, 3-column tactile pad grid with glowing emerald active pad, and a floating Studio Audio Dock.
+          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks typing, supports arbitrary 1–4 key combinations, multiple shortcuts per clip/global action, stuck-key pruning, and a live **Record Hotkey** modal.
+          - **5 Switchable Themes:** \`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, and \`Warm Stone\`.
+          - **Waveform Preview & Clip Customization:** 48-bin waveform seek bar, per-clip volume (0–200%), trim range, loop mode, categories/favorites, custom colors & icons, and profile export/import.
+          - **One-Click \`ffmpeg\` & \`yt-dlp\` Installer:** Official Microsoft WinGet (\`--source winget\`) with explicit confirmation modal.
+          - **Windows Security Hardening & Provenance:** UAC \`asInvoker\` manifest, full PE metadata, native \`ShellExecuteW\`, \`SHA256SUMS.txt\`, and GitHub SLSA build provenance.
 
           ### Assets
           Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo shabriafrizal/Harmonyx\`.

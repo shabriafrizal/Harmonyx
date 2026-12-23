@@ -5,13 +5,13 @@
 <p align="center">A fast, low-idle-RAM software soundboard written in Rust</p>
 
 ## Features
-- **Astryx-inspired semantic UI (`eframe`/`egui`):** clean left sidebar navigation rail, spacious sound cards, search across titles & shortcuts, inline clip rename, drag-and-drop import, and **5 switchable themes** (`Neutral Dark`, `Neutral Light`, `Gothic`, `Matcha`, `Warm Stone`).
-- **Waveform seek bar & clip customization:** interactive 48-bin waveform preview with hover timestamp, trim start/end markers, per-clip volume (0–200%), loop toggle, 8 accent colors, and 9 vector icons.
-- **Categories, favorites & profiles:** organize clips into custom category tabs and Favorites, and export/import soundboard profiles (merge or replace).
-- **Dual output devices** (Speakers + optional Mic / Virtual Cable) with independent volume/mute controls and **Single vs. Overlap** playback mode.
-- **Low idle RAM:** lazy streaming audio via `rodio` (streams open only during playback and drop immediately when idle), event-driven GUI repainting (0 Hz idle), and working-set trimming when hidden to the system tray.
+- **Zero-OpenGL Poppins UI (`winit` + `softbuffer` + `fontdue`):** tactile 3-column Stream Deck–inspired pad grid, left icon navigation sidebar, crisp anti-aliased vector icons, floating Studio Audio Dock, embedded **Poppins** typography, and **5 switchable themes** (`Neutral Dark`, `Neutral Light`, `Gothic`, `Matcha`, `Warm Stone`).
+- **Ultra-low RAM (≤10 MB target):** NO browser engine and NO OpenGL/GPU drivers loaded; lazy streaming audio via `rodio` drops streams when idle, and hiding to the tray destroys the window framebuffer completely and trims working-set memory.
 - **System tray & Windows startup:** optional **Start with Windows**, **Start minimized to tray** (`--minimized`), and **Close button hides to tray** right in Settings.
 - **Non-blocking multi-key hotkeys (Windows Raw Input):** passive `RIDEV_INPUTSINK` listener **never blocks or swallows your typing**, supports arbitrary 1–4 key combinations (e.g. `Ctrl+Shift+1`, `Alt+Q+W`, `Numpad5`, `F13`), **multiple bindings per clip/global action**, stuck-key pruning, and a live key-recording modal.
+- **Dual output devices:** route clips simultaneously to **Speakers (Primary)** and a **Mic / Virtual Cable (Secondary)** with independent live volume sliders, plus global **Pause All**, **Stop All**, and **Overlap / Single** mode.
+- **Per-clip waveform, trim & customization:** 48-bin waveform preview with click-and-drag seeking, start/end trim range, per-clip volume, loop mode, custom accent colors, and vector icons.
+- **Categories, favorites & profiles:** organize sounds into custom categories or Favorites, filter instantly with `Ctrl+K`, and export/import portable soundboard profiles.
 - **`ffmpeg` auto-conversion & `yt-dlp` import:** non-native formats (`m4a`, `opus`, `webm`, `mp4`, `mkv`, `aac`, `wma`, etc.) auto-convert to seekable FLAC; download audio from URLs (`--no-playlist`); one-click installer via `winget` in Settings.
 - **Auto-update checker:** checks GitHub Releases on startup or on demand from Settings.
 
@@ -70,7 +70,7 @@ Harmony works out of the box for WAV, MP3, FLAC, and OGG files. For extra featur
 On Windows, click **Install Tools** in the top bar (or **Install Both** inside **Settings → External Tools**) to install official packages via Microsoft WinGet (`--source winget`), or set custom binary paths manually.
 
 ## Security & Windows Trust
-Harmony uses native `RegisterHotKey` (no keyboard hooks), native `ShellExecuteW` (no `cmd.exe` spawning), an `asInvoker` Windows manifest with full PE metadata, `SHA256SUMS.txt`, and GitHub SLSA build provenance. See [SECURITY.md](SECURITY.md) for details and optional Authenticode signing setup to remove SmartScreen "Unknown publisher" warnings.
+Harmony uses passive Windows Raw Input (`RIDEV_INPUTSINK` — no keyboard hooks, never intercepts typing), native `ShellExecuteW` (no `cmd.exe` spawning), an `asInvoker` Windows manifest with full PE metadata, `SHA256SUMS.txt`, and GitHub SLSA build provenance. See [SECURITY.md](SECURITY.md) for details and optional Authenticode signing setup to remove SmartScreen "Unknown publisher" warnings.
 
 ## Building & Testing
 Requires stable Rust (2021 edition — no nightly toolchain required):

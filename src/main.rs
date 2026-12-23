@@ -1,44 +1,71 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app;
 mod audio;
 mod config;
 mod hotkeys;
 mod media;
 mod startup;
 mod theme;
-mod ui;
 mod update;
-mod widgets;
+mod canvas;
 
+use app::{AppUserEvent, HarmonyApp};
 use audio::AudioEngine;
 use config::{config_path, Config};
-use eframe::egui::{self, ViewportBuilder, ViewportCommand};
 use hotkeys::HotkeyService;
 use single_instance::SingleInstance;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, RwLock};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use ui::{HarmonyApp, SharedBridgeState};
+use winit::event_loop::{EventLoop, EventLoopProxy};
 
-fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+fn build_tray_icon() -> Option<(
+    tray_icon::TrayIcon,
+    tray_icon::menu::MenuId,
+    tray_icon::menu::MenuId,
+    tray_icon::menu::MenuId,
+    tray_icon::menu::MenuId,
+)> {
     let bytes = include_bytes!("../res/logo.png");
-    let img = image::load_from_memory(bytes).ok()?.resize_exact(
-        64,
-        64,
-        image::imageops::FilterType::Lanczos3,
-    );
+    let img = image::load_from_memory(bytes)
+        .ok()?
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
-    Some((rgba.into_raw(), w, h))
+    let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()?;
+
+    let menu = Menu::new();
+    let show = MenuItem::new("Show / Hide", true, None);
+    let pause = MenuItem::new("Pause / Resume", true, None);
+    let stop = MenuItem::new("Stop All", true, None);
+    let quit = MenuItem::new("Quit Harmony", true, None);
+    let _ = menu.append(&show);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&pause);
+    let _ = menu.append(&stop);
+    let _ = menu.append(&PredefinedMenuItem::separator());
+    let _ = menu.append(&quit);
+
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Harmony Soundboard")
+        .with_icon(icon)
+        .build()
+        .ok()?;
+    Some((
+        tray,
+        show.id().clone(),
+        pause.id().clone(),
+        stop.id().clone(),
+        quit.id().clone(),
+    ))
 }
 
-fn spawn_tray_bridge(
-    ctx: egui::Context,
-    engine: AudioEngine,
-    bridge: Arc<SharedBridgeState>,
+fn spawn_tray_listener(
+    proxy: EventLoopProxy<AppUserEvent>,
     show_id: tray_icon::menu::MenuId,
     pause_id: tray_icon::menu::MenuId,
     stop_id: tray_icon::menu::MenuId,
@@ -46,76 +73,51 @@ fn spawn_tray_bridge(
 ) {
     let tray_rx = TrayIconEvent::receiver().clone();
     let menu_rx = MenuEvent::receiver().clone();
-
-    let toggle_window = |ctx: &egui::Context, bridge: &SharedBridgeState| {
-        let now_visible = !bridge.window_visible.load(Ordering::Relaxed);
-        bridge.window_visible.store(now_visible, Ordering::Relaxed);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(now_visible));
-        if now_visible {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-        } else {
-            startup::trim_working_set();
-        }
-        ctx.request_repaint();
-    };
-
     let _ = std::thread::Builder::new()
         .name("harmony-tray".into())
         .spawn(move || loop {
-            if bridge.shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-
-            while let Ok(event) = tray_rx.try_recv() {
+            while let Ok(ev) = tray_rx.try_recv() {
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
                     ..
-                } = event
+                } = ev
                 {
-                    toggle_window(&ctx, &bridge);
+                    let _ = proxy.send_event(AppUserEvent::TrayToggleWindow);
                 }
             }
-
-            while let Ok(event) = menu_rx.try_recv() {
-                if event.id == show_id {
-                    toggle_window(&ctx, &bridge);
-                } else if event.id == pause_id {
-                    engine.toggle_pause_all();
-                    if bridge.window_visible.load(Ordering::Relaxed) {
-                        ctx.request_repaint();
-                    }
-                } else if event.id == stop_id {
-                    engine.stop_all();
-                    if bridge.window_visible.load(Ordering::Relaxed) {
-                        ctx.request_repaint();
-                    }
-                } else if event.id == quit_id {
-                    bridge.shutdown.store(true, Ordering::Relaxed);
-                    engine.shutdown();
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                    ctx.request_repaint();
+            while let Ok(ev) = menu_rx.try_recv() {
+                if ev.id == show_id {
+                    let _ = proxy.send_event(AppUserEvent::TrayToggleWindow);
+                } else if ev.id == pause_id {
+                    let _ = proxy.send_event(AppUserEvent::TrayPauseResume);
+                } else if ev.id == stop_id {
+                    let _ = proxy.send_event(AppUserEvent::TrayStopAll);
+                } else if ev.id == quit_id {
+                    let _ = proxy.send_event(AppUserEvent::TrayQuit);
                     return;
                 }
             }
-
             std::thread::sleep(Duration::from_millis(30));
         });
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
-
     let Ok(instance) = SingleInstance::new("Harmony") else {
-        return Ok(());
+        return;
     };
     if !instance.is_single() {
-        return Ok(());
+        return;
     }
 
     let config = Config::load_from_path(&config_path());
     let start_hidden = start_minimized_arg || config.settings.start_minimized;
+
+    let Ok(event_loop) = EventLoop::<AppUserEvent>::with_user_event().build() else {
+        return;
+    };
+    let proxy = event_loop.create_proxy();
 
     let engine = AudioEngine::new(
         config.primary_device.clone(),
@@ -125,84 +127,33 @@ fn main() -> eframe::Result<()> {
         config.settings.exclusive_play,
     );
 
-    let icon_rgba = load_app_icon_rgba();
-    let viewport_icon = icon_rgba.as_ref().map(|(rgba, w, h)| {
-        Arc::new(egui::IconData {
-            rgba: rgba.clone(),
-            width: *w,
-            height: *h,
-        })
+    let clip_lookup = Arc::new(RwLock::new(HashMap::new()));
+    let (record_tx, record_rx) = mpsc::channel();
+    let wake_proxy = proxy.clone();
+    let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = wake_proxy.send_event(AppUserEvent::Wake);
+    });
+    let (hotkeys, hk_warn) =
+        HotkeyService::start(engine.clone(), Arc::clone(&clip_lookup), record_tx, wake_ui);
+
+    let tray_icon = build_tray_icon().map(|(tray, s, p, st, q)| {
+        spawn_tray_listener(proxy.clone(), s, p, st, q);
+        tray
     });
 
-    let mut viewport = ViewportBuilder::default()
-        .with_title("Harmony")
-        .with_inner_size([1200.0, 740.0])
-        .with_min_inner_size([820.0, 520.0])
-        .with_visible(!start_hidden);
-    if let Some(icon) = viewport_icon {
-        viewport = viewport.with_icon(icon);
+    let mut app = HarmonyApp::new(
+        proxy,
+        config,
+        engine,
+        hotkeys,
+        clip_lookup,
+        record_rx,
+        tray_icon,
+        start_hidden,
+        hk_warn,
+    );
+    if start_hidden {
+        startup::trim_working_set();
     }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    let tray_icon_rgba = icon_rgba;
-
-    eframe::run_native(
-        "Harmony",
-        options,
-        Box::new(move |cc| {
-            let bridge = Arc::new(SharedBridgeState::new(!start_hidden));
-            let (record_tx, record_rx) = mpsc::channel();
-            let (hotkeys, hk_warn) = HotkeyService::start(
-                engine.clone(),
-                Arc::clone(&bridge.clip_lookup),
-                record_tx,
-                cc.egui_ctx.clone(),
-            );
-
-            let tray_menu = Menu::new();
-            let show_item = MenuItem::new("Show / Hide", true, None);
-            let pause_item = MenuItem::new("Pause / Resume", true, None);
-            let stop_item = MenuItem::new("Stop All", true, None);
-            let quit_item = MenuItem::new("Quit Harmony", true, None);
-            let _ = tray_menu.append(&show_item);
-            let _ = tray_menu.append(&PredefinedMenuItem::separator());
-            let _ = tray_menu.append(&pause_item);
-            let _ = tray_menu.append(&stop_item);
-            let _ = tray_menu.append(&PredefinedMenuItem::separator());
-            let _ = tray_menu.append(&quit_item);
-
-            let tray_icon = (|| {
-                let (rgba, w, h) = tray_icon_rgba?;
-                let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
-                TrayIconBuilder::new()
-                    .with_menu(Box::new(tray_menu))
-                    .with_tooltip("Harmony Soundboard")
-                    .with_icon(icon)
-                    .build()
-                    .ok()
-            })();
-
-            spawn_tray_bridge(
-                cc.egui_ctx.clone(),
-                engine.clone(),
-                Arc::clone(&bridge),
-                show_item.id().clone(),
-                pause_item.id().clone(),
-                stop_item.id().clone(),
-                quit_item.id().clone(),
-            );
-
-            if start_hidden {
-                startup::trim_working_set();
-            }
-
-            Ok(Box::new(HarmonyApp::new(
-                cc, config, engine, hotkeys, record_rx, bridge, tray_icon, hk_warn,
-            )))
-        }),
-    )
+    let _ = event_loop.run_app(&mut app);
 }
