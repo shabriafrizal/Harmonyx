@@ -6,6 +6,8 @@ mod hotkeys;
 mod media;
 mod startup;
 mod ui;
+mod update;
+mod widgets;
 
 use audio::AudioEngine;
 use config::{config_path, Config};
@@ -81,8 +83,8 @@ fn spawn_event_bridge(
                             .read()
                             .ok()
                             .and_then(|m| m.get(&clip_id).cloned());
-                        if let Some((path, dur)) = target {
-                            engine.play_or_restart(clip_id, path, dur);
+                        if let Some(spec) = target {
+                            engine.play_or_restart(clip_id, spec);
                         }
                     }
                     Some(HotkeyAction::PauseResumeAll) => engine.toggle_pause_all(),
@@ -149,6 +151,7 @@ fn main() -> eframe::Result<()> {
         config.secondary_device.clone(),
         config.volume,
         config.muted,
+        config.settings.exclusive_play,
     );
 
     let icon_rgba = load_app_icon_rgba();
@@ -162,8 +165,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Harmony")
-        .with_inner_size([1120.0, 680.0])
-        .with_min_inner_size([720.0, 460.0])
+        .with_inner_size([1160.0, 720.0])
+        .with_min_inner_size([740.0, 480.0])
         .with_visible(!start_hidden);
     if let Some(icon) = viewport_icon {
         viewport = viewport.with_icon(icon);

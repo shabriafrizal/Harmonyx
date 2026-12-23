@@ -8,6 +8,35 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+pub const WAVEFORM_BINS: usize = 48;
+
+#[derive(Clone, Debug)]
+pub struct AudioProbe {
+    pub duration: Duration,
+    pub waveform: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipPlaySpec {
+    pub path: PathBuf,
+    pub duration: Duration,
+    pub volume: f32,
+    pub trim_start: Duration,
+    pub trim_end: Option<Duration>,
+    pub looped: bool,
+}
+
+impl ClipPlaySpec {
+    pub fn effective_bounds(&self) -> (Duration, Duration) {
+        let start = self.trim_start.min(self.duration);
+        let end = self
+            .trim_end
+            .unwrap_or(self.duration)
+            .clamp(start, self.duration);
+        (start, end)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipStatus {
     Stopped,
@@ -34,27 +63,39 @@ pub struct PlaybackSnapshot {
 enum AudioCommand {
     PlayOrRestart {
         clip_id: u64,
-        path: PathBuf,
-        duration: Duration,
+        spec: ClipPlaySpec,
     },
     TogglePlayPause {
         clip_id: u64,
-        path: PathBuf,
-        duration: Duration,
+        spec: ClipPlaySpec,
     },
     Restart {
         clip_id: u64,
-        path: PathBuf,
-        duration: Duration,
+        spec: ClipPlaySpec,
     },
     StopClip {
         clip_id: u64,
     },
     Seek {
         clip_id: u64,
-        path: PathBuf,
-        duration: Duration,
+        spec: ClipPlaySpec,
         target: Duration,
+    },
+    SetClipVolume {
+        clip_id: u64,
+        volume: f32,
+    },
+    SetClipLooped {
+        clip_id: u64,
+        looped: bool,
+    },
+    SetClipTrim {
+        clip_id: u64,
+        trim_start: Duration,
+        trim_end: Option<Duration>,
+    },
+    SetExclusivePlay {
+        enabled: bool,
     },
     TogglePauseAll,
     StopAll,
@@ -74,8 +115,7 @@ enum AudioCommand {
 struct ActiveClip {
     primary: Sink,
     secondary: Option<Sink>,
-    path: PathBuf,
-    duration: Duration,
+    spec: ClipPlaySpec,
     paused: bool,
     last_pos: Duration,
 }
@@ -88,14 +128,14 @@ impl ActiveClip {
     }
 
     fn current_pos(&self) -> Duration {
-        let pos = self.primary.get_pos();
-        clamp_seek_position(pos, self.duration)
+        clamp_seek_position(self.primary.get_pos(), self.spec.duration)
     }
 
-    fn set_volumes(&self, primary_vol: f32, secondary_vol: f32) {
-        self.primary.set_volume(primary_vol);
+    fn set_volumes(&self, master_primary: f32, master_secondary: f32) {
+        let clip_vol = self.spec.volume.clamp(0.0, 2.0);
+        self.primary.set_volume((master_primary * clip_vol).clamp(0.0, 2.0));
         if let Some(sec) = &self.secondary {
-            sec.set_volume(secondary_vol);
+            sec.set_volume((master_secondary * clip_vol).clamp(0.0, 2.0));
         }
     }
 
@@ -131,6 +171,7 @@ struct WorkerState {
     secondary_volume: f32,
     primary_muted: bool,
     secondary_muted: bool,
+    exclusive_play: bool,
     // Kept as Option so streams & OS audio buffers are completely freed whenever idle.
     primary_stream: Option<(OutputStream, OutputStreamHandle, String)>,
     secondary_stream: Option<(OutputStream, OutputStreamHandle, String)>,
@@ -187,8 +228,9 @@ impl WorkerState {
                     })
                     .ok_or_else(|| "No default audio output device available.".to_string())?,
             };
-            let (stream, handle) = OutputStream::try_from_device(&device)
-                .map_err(|e| format!("Failed to open primary audio device \"{resolved_name}\": {e}"))?;
+            let (stream, handle) = OutputStream::try_from_device(&device).map_err(|e| {
+                format!("Failed to open primary audio device \"{resolved_name}\": {e}")
+            })?;
             self.primary_stream = Some((stream, handle, resolved_name));
         }
 
@@ -228,24 +270,41 @@ impl WorkerState {
 
     fn open_clip(
         &mut self,
-        path: &Path,
-        duration: Duration,
+        spec: &ClipPlaySpec,
         offset: Duration,
         start_paused: bool,
     ) -> Result<ActiveClip, String> {
         self.ensure_streams()?;
-        let (p_vol, s_vol) = self.effective_volumes();
-        let target = clamp_seek_position(offset, duration);
+        let (master_p, master_s) = self.effective_volumes();
+        let clip_vol = spec.volume.clamp(0.0, 2.0);
+        let (trim_start, trim_end) = spec.effective_bounds();
+        let target = if trim_end > trim_start {
+            offset.clamp(trim_start, trim_end)
+        } else {
+            clamp_seek_position(offset, spec.duration)
+        };
 
         let primary_handle = &self
             .primary_stream
             .as_ref()
             .ok_or_else(|| "Primary audio stream unavailable.".to_string())?
             .1;
-        let primary = create_sink_at(primary_handle, path, target, p_vol, start_paused)?;
+        let primary = create_sink_at(
+            primary_handle,
+            &spec.path,
+            target,
+            (master_p * clip_vol).clamp(0.0, 2.0),
+            start_paused,
+        )?;
 
         let secondary = if let Some((_, sec_handle, _)) = &self.secondary_stream {
-            match create_sink_at(sec_handle, path, target, s_vol, start_paused) {
+            match create_sink_at(
+                sec_handle,
+                &spec.path,
+                target,
+                (master_s * clip_vol).clamp(0.0, 2.0),
+                start_paused,
+            ) {
                 Ok(s) => Some(s),
                 Err(err) => {
                     self.last_error = Some(format!("Secondary playback error: {err}"));
@@ -259,25 +318,30 @@ impl WorkerState {
         Ok(ActiveClip {
             primary,
             secondary,
-            path: path.to_path_buf(),
-            duration,
+            spec: spec.clone(),
             paused: start_paused,
             last_pos: target,
         })
     }
 
-    fn start_clip(
-        &mut self,
-        clip_id: u64,
-        path: PathBuf,
-        duration: Duration,
-        offset: Duration,
-        start_paused: bool,
-    ) {
+    fn start_clip(&mut self, clip_id: u64, spec: ClipPlaySpec, offset: Duration, start_paused: bool) {
+        if self.exclusive_play {
+            let others: Vec<u64> = self
+                .active_clips
+                .keys()
+                .copied()
+                .filter(|id| *id != clip_id)
+                .collect();
+            for other_id in others {
+                if let Some(existing) = self.active_clips.remove(&other_id) {
+                    existing.stop();
+                }
+            }
+        }
         if let Some(existing) = self.active_clips.remove(&clip_id) {
             existing.stop();
         }
-        match self.open_clip(&path, duration, offset, start_paused) {
+        match self.open_clip(&spec, offset, start_paused) {
             Ok(clip) => {
                 self.last_error = None;
                 self.active_clips.insert(clip_id, clip);
@@ -291,8 +355,8 @@ impl WorkerState {
         }
     }
 
-    fn seek_clip(&mut self, clip_id: u64, path: PathBuf, duration: Duration, target: Duration) {
-        let clamped = clamp_seek_position(target, duration);
+    fn seek_clip(&mut self, clip_id: u64, spec: ClipPlaySpec, target: Duration) {
+        let clamped = clamp_seek_position(target, spec.duration);
         if let Some(clip) = self.active_clips.get_mut(&clip_id) {
             let mut ok = clip.primary.try_seek(clamped).is_ok();
             if ok {
@@ -305,28 +369,59 @@ impl WorkerState {
                 self.last_error = None;
                 return;
             }
-            // Fallback when the underlying decoder cannot seek in place.
             let was_paused = clip.paused;
-            let clip_path = clip.path.clone();
-            let clip_dur = clip.duration;
-            self.start_clip(clip_id, clip_path, clip_dur, clamped, was_paused);
+            let clip_spec = clip.spec.clone();
+            self.start_clip(clip_id, clip_spec, clamped, was_paused);
         } else {
-            self.start_clip(clip_id, path, duration, clamped, false);
+            self.start_clip(clip_id, spec, clamped, false);
         }
     }
 
-    fn reap_finished(&mut self) {
-        let finished: Vec<u64> = self
-            .active_clips
-            .iter()
-            .filter(|(_, clip)| clip.is_finished())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in finished {
+    fn tick_active_clips(&mut self) {
+        let mut to_stop = Vec::new();
+        let mut to_loop: Vec<(u64, ClipPlaySpec, Duration)> = Vec::new();
+
+        for (id, clip) in &self.active_clips {
+            if clip.paused {
+                continue;
+            }
+            let (trim_start, trim_end) = clip.spec.effective_bounds();
+            let hit_trim_end = trim_end > trim_start
+                && clip.spec.trim_end.is_some()
+                && clip.current_pos() >= trim_end;
+            if hit_trim_end || clip.is_finished() {
+                if clip.spec.looped {
+                    to_loop.push((*id, clip.spec.clone(), trim_start));
+                } else {
+                    to_stop.push(*id);
+                }
+            }
+        }
+
+        for id in to_stop {
             if let Some(clip) = self.active_clips.remove(&id) {
                 clip.stop();
             }
         }
+
+        for (id, spec, start) in to_loop {
+            if let Some(clip) = self.active_clips.get_mut(&id) {
+                if !clip.is_finished() {
+                    let mut ok = clip.primary.try_seek(start).is_ok();
+                    if ok {
+                        if let Some(sec) = &clip.secondary {
+                            ok = sec.try_seek(start).is_ok();
+                        }
+                    }
+                    if ok {
+                        clip.last_pos = start;
+                        continue;
+                    }
+                }
+            }
+            self.start_clip(id, spec, start, false);
+        }
+
         if self.active_clips.is_empty() {
             self.drop_streams();
         }
@@ -334,24 +429,17 @@ impl WorkerState {
 
     fn handle_command(&mut self, cmd: AudioCommand) -> bool {
         match cmd {
-            AudioCommand::PlayOrRestart {
-                clip_id,
-                path,
-                duration,
-            } => {
+            AudioCommand::PlayOrRestart { clip_id, spec } => {
                 if let Some(clip) = self.active_clips.get_mut(&clip_id) {
                     if clip.paused {
                         clip.play();
                         return true;
                     }
                 }
-                self.start_clip(clip_id, path, duration, Duration::ZERO, false);
+                let (start, _) = spec.effective_bounds();
+                self.start_clip(clip_id, spec, start, false);
             }
-            AudioCommand::TogglePlayPause {
-                clip_id,
-                path,
-                duration,
-            } => {
+            AudioCommand::TogglePlayPause { clip_id, spec } => {
                 if let Some(clip) = self.active_clips.get_mut(&clip_id) {
                     if clip.paused {
                         clip.play();
@@ -359,15 +447,13 @@ impl WorkerState {
                         clip.pause();
                     }
                 } else {
-                    self.start_clip(clip_id, path, duration, Duration::ZERO, false);
+                    let (start, _) = spec.effective_bounds();
+                    self.start_clip(clip_id, spec, start, false);
                 }
             }
-            AudioCommand::Restart {
-                clip_id,
-                path,
-                duration,
-            } => {
-                self.start_clip(clip_id, path, duration, Duration::ZERO, false);
+            AudioCommand::Restart { clip_id, spec } => {
+                let (start, _) = spec.effective_bounds();
+                self.start_clip(clip_id, spec, start, false);
             }
             AudioCommand::StopClip { clip_id } => {
                 if let Some(clip) = self.active_clips.remove(&clip_id) {
@@ -379,11 +465,35 @@ impl WorkerState {
             }
             AudioCommand::Seek {
                 clip_id,
-                path,
-                duration,
+                spec,
                 target,
             } => {
-                self.seek_clip(clip_id, path, duration, target);
+                self.seek_clip(clip_id, spec, target);
+            }
+            AudioCommand::SetClipVolume { clip_id, volume } => {
+                let (master_p, master_s) = self.effective_volumes();
+                if let Some(clip) = self.active_clips.get_mut(&clip_id) {
+                    clip.spec.volume = volume.clamp(0.0, 2.0);
+                    clip.set_volumes(master_p, master_s);
+                }
+            }
+            AudioCommand::SetClipLooped { clip_id, looped } => {
+                if let Some(clip) = self.active_clips.get_mut(&clip_id) {
+                    clip.spec.looped = looped;
+                }
+            }
+            AudioCommand::SetClipTrim {
+                clip_id,
+                trim_start,
+                trim_end,
+            } => {
+                if let Some(clip) = self.active_clips.get_mut(&clip_id) {
+                    clip.spec.trim_start = trim_start;
+                    clip.spec.trim_end = trim_end;
+                }
+            }
+            AudioCommand::SetExclusivePlay { enabled } => {
+                self.exclusive_play = enabled;
             }
             AudioCommand::TogglePauseAll => {
                 let any_playing = self.active_clips.values().any(|c| !c.paused);
@@ -455,7 +565,7 @@ impl WorkerState {
                 ClipPlaybackState {
                     status,
                     position: pos,
-                    duration: clip.duration,
+                    duration: clip.spec.duration,
                 },
             );
         }
@@ -513,6 +623,7 @@ impl AudioEngine {
         secondary_device: Option<String>,
         volume: (f32, f32),
         muted: (bool, bool),
+        exclusive_play: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<AudioCommand>();
         let snapshot = Arc::new(RwLock::new(PlaybackSnapshot::default()));
@@ -528,6 +639,7 @@ impl AudioEngine {
                     secondary_volume: volume.1.clamp(0.0, 1.0),
                     primary_muted: muted.0,
                     secondary_muted: muted.1,
+                    exclusive_play,
                     primary_stream: None,
                     secondary_stream: None,
                     active_clips: HashMap::new(),
@@ -548,7 +660,7 @@ impl AudioEngine {
                         }
                     };
 
-                    state.reap_finished();
+                    state.tick_active_clips();
                     state.write_snapshot(&worker_snapshot);
 
                     if !keep_running {
@@ -560,41 +672,48 @@ impl AudioEngine {
         Self { tx, snapshot }
     }
 
-    pub fn play_or_restart(&self, clip_id: u64, path: PathBuf, duration: Duration) {
-        let _ = self.tx.send(AudioCommand::PlayOrRestart {
-            clip_id,
-            path,
-            duration,
-        });
+    pub fn play_or_restart(&self, clip_id: u64, spec: ClipPlaySpec) {
+        let _ = self.tx.send(AudioCommand::PlayOrRestart { clip_id, spec });
     }
 
-    pub fn toggle_play_pause(&self, clip_id: u64, path: PathBuf, duration: Duration) {
-        let _ = self.tx.send(AudioCommand::TogglePlayPause {
-            clip_id,
-            path,
-            duration,
-        });
+    pub fn toggle_play_pause(&self, clip_id: u64, spec: ClipPlaySpec) {
+        let _ = self.tx.send(AudioCommand::TogglePlayPause { clip_id, spec });
     }
 
-    pub fn restart(&self, clip_id: u64, path: PathBuf, duration: Duration) {
-        let _ = self.tx.send(AudioCommand::Restart {
-            clip_id,
-            path,
-            duration,
-        });
+    pub fn restart(&self, clip_id: u64, spec: ClipPlaySpec) {
+        let _ = self.tx.send(AudioCommand::Restart { clip_id, spec });
     }
 
     pub fn stop_clip(&self, clip_id: u64) {
         let _ = self.tx.send(AudioCommand::StopClip { clip_id });
     }
 
-    pub fn seek(&self, clip_id: u64, path: PathBuf, duration: Duration, target: Duration) {
+    pub fn seek(&self, clip_id: u64, spec: ClipPlaySpec, target: Duration) {
         let _ = self.tx.send(AudioCommand::Seek {
             clip_id,
-            path,
-            duration,
+            spec,
             target,
         });
+    }
+
+    pub fn set_clip_volume(&self, clip_id: u64, volume: f32) {
+        let _ = self.tx.send(AudioCommand::SetClipVolume { clip_id, volume });
+    }
+
+    pub fn set_clip_looped(&self, clip_id: u64, looped: bool) {
+        let _ = self.tx.send(AudioCommand::SetClipLooped { clip_id, looped });
+    }
+
+    pub fn set_clip_trim(&self, clip_id: u64, trim_start: Duration, trim_end: Option<Duration>) {
+        let _ = self.tx.send(AudioCommand::SetClipTrim {
+            clip_id,
+            trim_start,
+            trim_end,
+        });
+    }
+
+    pub fn set_exclusive_play(&self, enabled: bool) {
+        let _ = self.tx.send(AudioCommand::SetExclusivePlay { enabled });
     }
 
     pub fn toggle_pause_all(&self) {
@@ -605,7 +724,13 @@ impl AudioEngine {
         let _ = self.tx.send(AudioCommand::StopAll);
     }
 
-    pub fn set_volumes(&self, primary: f32, secondary: f32, primary_muted: bool, secondary_muted: bool) {
+    pub fn set_volumes(
+        &self,
+        primary: f32,
+        secondary: f32,
+        primary_muted: bool,
+        secondary_muted: bool,
+    ) {
         let _ = self.tx.send(AudioCommand::SetVolumes {
             primary,
             secondary,
@@ -625,10 +750,7 @@ impl AudioEngine {
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
-        self.snapshot
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.snapshot.read().map(|s| s.clone()).unwrap_or_default()
     }
 }
 
@@ -649,16 +771,66 @@ pub fn list_output_devices() -> Vec<String> {
     list
 }
 
-pub fn probe_duration(path: &Path) -> Result<Duration, String> {
+fn downsample_peaks(chunks: &[u16], bins: usize) -> Vec<u8> {
+    if chunks.is_empty() || bins == 0 {
+        return vec![0; bins];
+    }
+    let max_peak = chunks.iter().copied().max().unwrap_or(0) as f32;
+    if max_peak <= 0.0 {
+        return vec![0; bins];
+    }
+    let mut out = Vec::with_capacity(bins);
+    for i in 0..bins {
+        let start = i * chunks.len() / bins;
+        let end = ((i + 1) * chunks.len() / bins).max(start + 1).min(chunks.len());
+        let peak = chunks[start..end].iter().copied().max().unwrap_or(0) as f32;
+        let scaled = ((peak / max_peak) * 100.0).round().clamp(0.0, 100.0) as u8;
+        out.push(scaled);
+    }
+    out
+}
+
+/// Single-pass duration + 48-bin waveform envelope probe.
+/// Bypasses `rodio` 0.19's `total_duration()`, which overflows by `u32::MAX` ns on exact-second files.
+pub fn probe_audio_info(path: &Path) -> Result<AudioProbe, String> {
     let file = File::open(path).map_err(|e| format!("Could not open {}: {e}", path.display()))?;
     let source = Decoder::new(BufReader::new(file))
         .map_err(|e| format!("Unsupported or invalid audio file {}: {e}", path.display()))?;
     let sample_rate = source.sample_rate().max(1) as u64;
     let channels = source.channels().max(1) as u64;
-    // rodio 0.19's symphonia total_duration() can be off by u32::MAX ns on exact-second files.
-    let samples = source.count() as u64;
-    let frames = samples / channels;
-    Ok(Duration::from_secs_f64(frames as f64 / sample_rate as f64))
+
+    const CHUNK_SAMPLES: usize = 2048;
+    let mut chunk_peaks: Vec<u16> = Vec::with_capacity(256);
+    let mut cur_peak: u16 = 0;
+    let mut in_chunk: usize = 0;
+    let mut total_samples: u64 = 0;
+
+    for sample in source {
+        let abs = sample.unsigned_abs();
+        if abs > cur_peak {
+            cur_peak = abs;
+        }
+        in_chunk += 1;
+        total_samples += 1;
+        if in_chunk >= CHUNK_SAMPLES {
+            chunk_peaks.push(cur_peak);
+            cur_peak = 0;
+            in_chunk = 0;
+        }
+    }
+    if in_chunk > 0 {
+        chunk_peaks.push(cur_peak);
+    }
+
+    let frames = total_samples / channels;
+    let duration = Duration::from_secs_f64(frames as f64 / sample_rate as f64);
+    let waveform = downsample_peaks(&chunk_peaks, WAVEFORM_BINS);
+    Ok(AudioProbe { duration, waveform })
+}
+
+#[allow(dead_code)]
+pub fn probe_duration(path: &Path) -> Result<Duration, String> {
+    probe_audio_info(path).map(|p| p.duration)
 }
 
 pub fn clamp_seek_position(target: Duration, total: Duration) -> Duration {
@@ -688,7 +860,7 @@ mod tests {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32) {
+    fn write_test_wav(path: &Path, sample_rate: u32, duration_secs: f32, freq_hz: f32) {
         let num_samples = (sample_rate as f32 * duration_secs) as u32;
         let data_size = num_samples * 2;
         let file_size = 36 + data_size;
@@ -698,30 +870,86 @@ mod tests {
         f.write_all(b"WAVE").unwrap();
         f.write_all(b"fmt ").unwrap();
         f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM
-        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&1u16.to_le_bytes()).unwrap();
+        f.write_all(&1u16.to_le_bytes()).unwrap();
         f.write_all(&sample_rate.to_le_bytes()).unwrap();
-        f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap(); // byte rate
-        f.write_all(&2u16.to_le_bytes()).unwrap(); // block align
-        f.write_all(&16u16.to_le_bytes()).unwrap(); // bits per sample
+        f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+        f.write_all(&2u16.to_le_bytes()).unwrap();
+        f.write_all(&16u16.to_le_bytes()).unwrap();
         f.write_all(b"data").unwrap();
         f.write_all(&data_size.to_le_bytes()).unwrap();
-        let silence = vec![0u8; data_size as usize];
-        f.write_all(&silence).unwrap();
+        for i in 0..num_samples {
+            let s = if freq_hz > 0.0 {
+                let t = i as f32 / sample_rate as f32;
+                ((t * freq_hz * std::f32::consts::TAU).sin() * 24_000.0) as i16
+            } else {
+                0i16
+            };
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
     }
 
     #[test]
-    fn test_probe_duration_on_generated_wav() {
+    fn test_probe_audio_info_waveform_and_duration() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let path = std::env::temp_dir().join(format!("harmony_probe_{nanos}.wav"));
-        write_test_wav(&path, 44_100, 1.0);
-        let dur = probe_duration(&path).unwrap();
-        let ms = dur.as_millis();
+        write_test_wav(&path, 44_100, 1.0, 440.0);
+        let probe = probe_audio_info(&path).unwrap();
+        let ms = probe.duration.as_millis();
         assert!((980..=1020).contains(&ms), "expected ~1000ms, got {ms}ms");
+        assert_eq!(probe.waveform.len(), WAVEFORM_BINS);
+        let max_bin = *probe.waveform.iter().max().unwrap();
+        assert!(max_bin > 80 && max_bin <= 100, "unexpected peak bin: {max_bin}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_clip_play_spec_effective_bounds() {
+        let normal = ClipPlaySpec {
+            path: PathBuf::from("a.wav"),
+            duration: Duration::from_secs(10),
+            volume: 1.0,
+            trim_start: Duration::from_secs(2),
+            trim_end: Some(Duration::from_secs(8)),
+            looped: false,
+        };
+        assert_eq!(
+            normal.effective_bounds(),
+            (Duration::from_secs(2), Duration::from_secs(8))
+        );
+
+        let inverted = ClipPlaySpec {
+            trim_start: Duration::from_secs(9),
+            trim_end: Some(Duration::from_secs(4)),
+            ..normal.clone()
+        };
+        assert_eq!(
+            inverted.effective_bounds(),
+            (Duration::from_secs(9), Duration::from_secs(9))
+        );
+
+        let over = ClipPlaySpec {
+            trim_start: Duration::from_secs(1),
+            trim_end: Some(Duration::from_secs(99)),
+            ..normal
+        };
+        assert_eq!(
+            over.effective_bounds(),
+            (Duration::from_secs(1), Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn test_downsample_peaks_to_48_bins() {
+        assert_eq!(downsample_peaks(&[], WAVEFORM_BINS).len(), WAVEFORM_BINS);
+        assert!(downsample_peaks(&[0, 0, 0], WAVEFORM_BINS)
+            .iter()
+            .all(|&v| v == 0));
+        let peaks = downsample_peaks(&[100, 200, 400, 200], 4);
+        assert_eq!(peaks, vec![25, 50, 100, 50]);
     }
 
     #[test]
@@ -743,8 +971,9 @@ mod tests {
 
     #[test]
     fn test_engine_state_transitions_and_idle_cleanup() {
-        let engine = AudioEngine::new(None, None, (0.5, 0.5), (false, false));
+        let engine = AudioEngine::new(None, None, (0.5, 0.5), (false, false), false);
         engine.set_volumes(0.9, 0.2, false, true);
+        engine.set_exclusive_play(true);
         engine.stop_all();
         std::thread::sleep(Duration::from_millis(50));
         let snap = engine.snapshot();

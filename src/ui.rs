@@ -1,15 +1,25 @@
-use crate::audio::{
-    format_duration, list_output_devices, probe_duration, AudioEngine, ClipStatus, PlaybackSnapshot,
+use crate::audio::{format_duration, list_output_devices, probe_audio_info, AudioEngine, ClipPlaySpec, ClipStatus, PlaybackSnapshot};
+use crate::config::{cache_dir, cleanup_cached_file, downloads_dir, ClipEntry, Config};
+use crate::hotkeys::{find_conflicts, format_egui_hotkey, normalize_hotkey_spec, HotkeyRegistry};
+use crate::media::{
+    convert_to_flac, download_from_url, find_binary, install_external_tool, is_native_format,
+    ExternalTool,
 };
-use crate::config::{
-    cache_dir, cleanup_cached_file, downloads_dir, ClipEntry, Config,
-};
-use crate::hotkeys::{find_conflicts, format_egui_hotkey, HotkeyAction, HotkeyRegistry};
-use crate::media::{convert_to_flac, download_from_url, find_binary, is_native_format};
 use crate::startup;
+use crate::update::{
+    check_latest_release, open_release_url, ReleaseInfo, UpdateStatus, CURRENT_VERSION,
+    GITHUB_REPO,
+};
+use crate::widgets::{
+    apply_theme, icon_button, paint_brand_mark, paint_clip_icon, tool_badge,
+    transport_circle_button, transport_small_button, waveform_seek_bar, IconKind, ACCENT,
+    ACCENT_SOFT, BG_CANVAS, BG_CARD, BG_CARD_HOVER, BG_CONTROL, BG_PANEL, BORDER_SUBTLE,
+    CLIP_COLOR_PALETTE, CLIP_ICONS, DANGER_RED, DANGER_SOFT, PAUSED_AMBER, PLAYING_GREEN,
+    TEXT_MUTED, TEXT_PRIMARY,
+};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, Vec2, ViewportCommand,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
+    Sense, Stroke, StrokeKind, Vec2, ViewportCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,22 +27,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-
-// Studio dark palette
-const BG_CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0E, 0x14);
-const BG_PANEL: Color32 = Color32::from_rgb(0x10, 0x14, 0x1D);
-const BG_CARD: Color32 = Color32::from_rgb(0x15, 0x1B, 0x26);
-const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1B, 0x23, 0x32);
-const BG_CONTROL: Color32 = Color32::from_rgb(0x1F, 0x28, 0x38);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x2F, 0x42);
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0xB4, 0xFF);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(0x0A, 0x34, 0x4A);
-const PLAYING_GREEN: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
-const PAUSED_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-const DANGER_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-const DANGER_SOFT: Color32 = Color32::from_rgb(0x3F, 0x17, 0x1A);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEB, 0xF0, 0xF7);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x95, 0xA8);
 
 #[derive(Clone, Debug)]
 pub enum BackgroundEvent {
@@ -42,6 +36,15 @@ pub enum BackgroundEvent {
         path: PathBuf,
         converted_path: Option<PathBuf>,
         duration_ms: u64,
+        waveform: Vec<u8>,
+    },
+    ToolInstalled {
+        message: String,
+        is_error: bool,
+    },
+    UpdateResult {
+        result: Result<UpdateStatus, String>,
+        manual: bool,
     },
     JobFinished(u64),
     Toast {
@@ -55,6 +58,13 @@ enum HotkeyCaptureTarget {
     Clip(u64),
     PauseResumeAll,
     StopAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CategoryFilter {
+    All,
+    Favorites,
+    Named(String),
 }
 
 #[derive(Clone, Debug)]
@@ -76,8 +86,8 @@ struct ToolStatus {
 }
 
 pub struct SharedBridgeState {
-    pub hotkey_map: RwLock<HashMap<u32, HotkeyAction>>,
-    pub clip_lookup: RwLock<HashMap<u64, (PathBuf, Duration)>>,
+    pub hotkey_map: RwLock<HashMap<u32, crate::hotkeys::HotkeyAction>>,
+    pub clip_lookup: RwLock<HashMap<u64, ClipPlaySpec>>,
     pub window_visible: AtomicBool,
     pub shutdown: AtomicBool,
 }
@@ -93,15 +103,28 @@ impl SharedBridgeState {
     }
 }
 
+pub fn spec_for_clip(clip: &ClipEntry) -> ClipPlaySpec {
+    ClipPlaySpec {
+        path: clip.playback_path().to_path_buf(),
+        duration: Duration::from_millis(clip.duration_ms),
+        volume: clip.volume,
+        trim_start: Duration::from_millis(clip.trim_start_ms),
+        trim_end: clip.trim_end_ms.map(Duration::from_millis),
+        looped: clip.looped,
+    }
+}
+
 pub struct HarmonyApp {
     config: Config,
     engine: AudioEngine,
     hotkeys: HotkeyRegistry,
     bridge: Arc<SharedBridgeState>,
-    // Keep TrayIcon alive on the main thread for the entire lifetime of the app.
     _tray_icon: Option<tray_icon::TrayIcon>,
     devices: Vec<String>,
     search_query: String,
+    category_filter: CategoryFilter,
+    adding_category: bool,
+    new_category_input: String,
     bg_tx: Sender<BackgroundEvent>,
     bg_rx: Receiver<BackgroundEvent>,
     next_job_id: u64,
@@ -110,6 +133,7 @@ pub struct HarmonyApp {
     show_url_modal: bool,
     url_input: String,
     show_settings_modal: bool,
+    customize_clip_id: Option<u64>,
     ffmpeg_input: String,
     ytdlp_input: String,
     tool_status: ToolStatus,
@@ -118,6 +142,8 @@ pub struct HarmonyApp {
     seek_drafts: HashMap<u64, f64>,
     last_audio_error: Option<String>,
     conflict_keys: HashSet<String>,
+    available_update: Option<ReleaseInfo>,
+    checking_update: bool,
 }
 
 impl HarmonyApp {
@@ -145,6 +171,9 @@ impl HarmonyApp {
             _tray_icon: tray_icon,
             devices,
             search_query: String::new(),
+            category_filter: CategoryFilter::All,
+            adding_category: false,
+            new_category_input: String::new(),
             bg_tx,
             bg_rx,
             next_job_id: 1,
@@ -153,6 +182,7 @@ impl HarmonyApp {
             show_url_modal: false,
             url_input: String::new(),
             show_settings_modal: false,
+            customize_clip_id: None,
             ffmpeg_input,
             ytdlp_input,
             tool_status: ToolStatus::default(),
@@ -161,6 +191,8 @@ impl HarmonyApp {
             seek_drafts: HashMap::new(),
             last_audio_error: None,
             conflict_keys: HashSet::new(),
+            available_update: None,
+            checking_update: false,
         };
 
         if let Some(warn) = startup_warning {
@@ -170,7 +202,11 @@ impl HarmonyApp {
         app.recheck_tools();
         app.sync_bridge_clips();
         app.sync_hotkeys();
-        app.backfill_missing_durations(&cc.egui_ctx);
+        app.backfill_missing_metadata(&cc.egui_ctx);
+
+        if app.config.settings.check_updates_on_startup {
+            app.start_update_check(&cc.egui_ctx, false);
+        }
 
         app
     }
@@ -197,13 +233,7 @@ impl HarmonyApp {
         if let Ok(mut map) = self.bridge.clip_lookup.write() {
             map.clear();
             for clip in &self.config.clips {
-                map.insert(
-                    clip.id,
-                    (
-                        clip.playback_path().to_path_buf(),
-                        Duration::from_millis(clip.duration_ms),
-                    ),
-                );
+                map.insert(clip.id, spec_for_clip(clip));
             }
         }
     }
@@ -221,7 +251,8 @@ impl HarmonyApp {
     }
 
     fn recheck_tools(&mut self) {
-        self.tool_status.ffmpeg = find_binary(self.config.settings.ffmpeg_path.as_deref(), &["ffmpeg"]);
+        self.tool_status.ffmpeg =
+            find_binary(self.config.settings.ffmpeg_path.as_deref(), &["ffmpeg"]);
         self.tool_status.ytdlp = find_binary(
             self.config.settings.ytdlp_path.as_deref(),
             &["yt-dlp", "youtube-dl"],
@@ -235,12 +266,50 @@ impl HarmonyApp {
         id
     }
 
-    fn backfill_missing_durations(&mut self, ctx: &egui::Context) {
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let result = check_latest_release(GITHUB_REPO, CURRENT_VERSION);
+            let _ = tx.send(BackgroundEvent::UpdateResult { result, manual });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn start_tool_install(&mut self, tool: ExternalTool, ctx: &egui::Context) {
+        let job_id = self.start_job(format!("Installing {}...", tool.display_name()));
+        let tx = self.bg_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            match install_external_tool(tool) {
+                Ok(msg) => {
+                    let _ = tx.send(BackgroundEvent::ToolInstalled {
+                        message: msg,
+                        is_error: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BackgroundEvent::ToolInstalled {
+                        message: err,
+                        is_error: true,
+                    });
+                }
+            }
+            let _ = tx.send(BackgroundEvent::JobFinished(job_id));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn backfill_missing_metadata(&mut self, ctx: &egui::Context) {
         let missing: Vec<(String, PathBuf, Option<PathBuf>)> = self
             .config
             .clips
             .iter()
-            .filter(|c| c.duration_ms == 0)
+            .filter(|c| c.duration_ms == 0 || c.waveform.is_empty())
             .map(|c| (c.name.clone(), c.path.clone(), c.converted_path.clone()))
             .collect();
         if missing.is_empty() {
@@ -253,12 +322,13 @@ impl HarmonyApp {
             let ctx_item = ctx_clone.clone();
             std::thread::spawn(move || {
                 let target = converted.as_deref().unwrap_or(&path);
-                if let Ok(dur) = probe_duration(target) {
+                if let Ok(probe) = probe_audio_info(target) {
                     let _ = tx_item.send(BackgroundEvent::ClipReady {
                         name,
                         path,
                         converted_path: converted,
-                        duration_ms: dur.as_millis() as u64,
+                        duration_ms: probe.duration.as_millis() as u64,
+                        waveform: probe.waveform,
                     });
                     ctx_item.request_repaint();
                 }
@@ -313,24 +383,25 @@ impl HarmonyApp {
             let cdir = cache_dir();
 
             std::thread::spawn(move || {
-                let result: Result<(Option<PathBuf>, u64), String> = (|| {
+                let result: Result<(Option<PathBuf>, u64, Vec<u8>), String> = (|| {
                     let converted = if native {
                         None
                     } else {
                         Some(convert_to_flac(&path, &cdir, ff_opt.as_deref())?)
                     };
                     let probe_target = converted.as_deref().unwrap_or(&path);
-                    let dur = probe_duration(probe_target)?;
-                    Ok((converted, dur.as_millis() as u64))
+                    let probe = probe_audio_info(probe_target)?;
+                    Ok((converted, probe.duration.as_millis() as u64, probe.waveform))
                 })();
 
                 match result {
-                    Ok((converted_path, duration_ms)) => {
+                    Ok((converted_path, duration_ms, waveform)) => {
                         let _ = tx.send(BackgroundEvent::ClipReady {
                             name: display_name,
                             path,
                             converted_path,
                             duration_ms,
+                            waveform,
                         });
                     }
                     Err(err) => {
@@ -367,12 +438,12 @@ impl HarmonyApp {
                     ytdlp_override.as_deref(),
                     ffmpeg_override.as_deref(),
                 )?;
-                let dur = probe_duration(&file_path)?;
-                Ok::<_, String>((name, file_path, dur.as_millis() as u64))
+                let probe = probe_audio_info(&file_path)?;
+                Ok::<_, String>((name, file_path, probe.duration.as_millis() as u64, probe.waveform))
             })();
 
             match result {
-                Ok((name, path, duration_ms)) => {
+                Ok((name, path, duration_ms, waveform)) => {
                     let _ = tx.send(BackgroundEvent::Toast {
                         message: format!("Downloaded \"{name}\""),
                         is_error: false,
@@ -382,6 +453,7 @@ impl HarmonyApp {
                         path,
                         converted_path: None,
                         duration_ms,
+                        waveform,
                     });
                 }
                 Err(err) => {
@@ -399,9 +471,68 @@ impl HarmonyApp {
         self.url_input.clear();
     }
 
+    fn export_profile_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Harmony Profile")
+            .add_filter("Harmony Profile", &["ron"])
+            .set_file_name("harmony-profile.ron")
+            .save_file()
+        {
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Harmony Profile");
+            match self.config.export_profile(&path, name) {
+                Ok(()) => self.push_toast(format!("Exported profile to {}", path.display()), false),
+                Err(err) => self.push_toast(format!("Export failed: {err}"), true),
+            }
+        }
+    }
+
+    fn import_profile_dialog(&mut self, replace: bool, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(if replace {
+                "Import Profile (Replace)"
+            } else {
+                "Import Profile (Merge)"
+            })
+            .add_filter("Harmony Profile", &["ron"])
+            .pick_file()
+        else {
+            return;
+        };
+
+        if replace {
+            self.engine.stop_all();
+            self.customize_clip_id = None;
+        }
+        match self.config.import_profile(&path, replace) {
+            Ok(report) => {
+                self.sync_bridge_clips();
+                self.sync_hotkeys();
+                self.save_config();
+                self.backfill_missing_metadata(ctx);
+                let msg = if report.missing_files > 0 {
+                    format!(
+                        "Imported {} clip(s) ({} audio file(s) not found on disk).",
+                        report.imported_clips, report.missing_files
+                    )
+                } else {
+                    format!("Imported {} clip(s).", report.imported_clips)
+                };
+                self.push_toast(msg, report.missing_files > 0);
+            }
+            Err(err) => self.push_toast(err, true),
+        }
+    }
+
     fn process_background_events(&mut self, ctx: &egui::Context) {
         let mut config_dirty = false;
         let mut files_to_import: Vec<PathBuf> = Vec::new();
+        let active_cat = match &self.category_filter {
+            CategoryFilter::Named(c) => c.clone(),
+            _ => String::new(),
+        };
 
         while let Ok(evt) = self.bg_rx.try_recv() {
             match evt {
@@ -411,6 +542,7 @@ impl HarmonyApp {
                     path,
                     converted_path,
                     duration_ms,
+                    waveform,
                 } => {
                     if let Some(existing) = self.config.clips.iter_mut().find(|c| c.path == path) {
                         if existing.duration_ms == 0 && duration_ms > 0 {
@@ -421,6 +553,10 @@ impl HarmonyApp {
                             existing.converted_path = converted_path;
                             config_dirty = true;
                         }
+                        if existing.waveform.is_empty() && !waveform.is_empty() {
+                            existing.waveform = waveform;
+                            config_dirty = true;
+                        }
                     } else {
                         let id = self.config.allocate_id();
                         self.config.clips.push(ClipEntry {
@@ -429,9 +565,37 @@ impl HarmonyApp {
                             path,
                             converted_path,
                             duration_ms,
-                            hotkey: None,
+                            waveform,
+                            category: active_cat.clone(),
+                            ..ClipEntry::default()
                         });
                         config_dirty = true;
+                    }
+                }
+                BackgroundEvent::ToolInstalled { message, is_error } => {
+                    self.recheck_tools();
+                    self.push_toast(message, is_error);
+                }
+                BackgroundEvent::UpdateResult { result, manual } => {
+                    self.checking_update = false;
+                    match result {
+                        Ok(UpdateStatus::UpdateAvailable(info)) => {
+                            self.available_update = Some(info);
+                        }
+                        Ok(UpdateStatus::UpToDate { latest_tag }) => {
+                            self.available_update = None;
+                            if manual {
+                                self.push_toast(
+                                    format!("You're up to date (latest: {latest_tag})."),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.push_toast(err, true);
+                            }
+                        }
                     }
                 }
                 BackgroundEvent::JobFinished(job_id) => {
@@ -471,9 +635,7 @@ impl HarmonyApp {
             return;
         };
 
-        let events = ctx.input(|i| (i.modifiers, i.events.clone()));
-        let (mods, evts) = events;
-
+        let (mods, evts) = ctx.input(|i| (i.modifiers, i.events.clone()));
         for ev in evts {
             if let egui::Event::Key {
                 key,
@@ -521,6 +683,9 @@ impl HarmonyApp {
     fn remove_clip(&mut self, clip_id: u64) {
         self.engine.stop_clip(clip_id);
         self.seek_drafts.remove(&clip_id);
+        if self.customize_clip_id == Some(clip_id) {
+            self.customize_clip_id = None;
+        }
         if let Some(pos) = self.config.clips.iter().position(|c| c.id == clip_id) {
             let removed = self.config.clips.remove(pos);
             if let Some(converted) = removed.converted_path {
@@ -556,33 +721,33 @@ impl HarmonyApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                    // Brand mark + title
                     let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                     paint_brand_mark(ui.painter(), logo_rect);
-                    ui.label(
-                        RichText::new("HARMONY")
-                            .size(16.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    let count_text = format!("{}", self.config.clips.len());
+                    ui.label(RichText::new("HARMONY").size(16.0).strong().color(ACCENT));
                     Frame::NONE
                         .fill(BG_CONTROL)
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(7, 2))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(count_text).size(11.0).color(TEXT_MUTED));
+                            ui.label(
+                                RichText::new(format!("{}", self.config.clips.len()))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
                         });
 
                     ui.add_space(10.0);
 
-                    // Search box
                     let search_w = (ui.available_width() - 310.0).clamp(120.0, 320.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(search_w, 28.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
-                            let extra = if self.search_query.is_empty() { 0.0 } else { 24.0 };
+                            let extra = if self.search_query.is_empty() {
+                                0.0
+                            } else {
+                                24.0
+                            };
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.search_query)
                                     .desired_width(search_w - extra)
@@ -601,7 +766,6 @@ impl HarmonyApp {
                         },
                     );
 
-                    // Right-aligned primary actions
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -646,13 +810,141 @@ impl HarmonyApp {
             });
     }
 
+    fn draw_category_bar(&mut self, ctx: &egui::Context) {
+        let categories = self.config.all_categories();
+        let mut remove_cat: Option<String> = None;
+        let mut add_cat: Option<String> = None;
+
+        egui::TopBottomPanel::top("category_bar")
+            .frame(
+                Frame::NONE
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(16, 6))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                    if category_pill(ui, "All", self.category_filter == CategoryFilter::All).clicked()
+                    {
+                        self.category_filter = CategoryFilter::All;
+                    }
+                    let fav_count = self.config.clips.iter().filter(|c| c.favorite).count();
+                    let fav_label = if fav_count > 0 {
+                        format!("Favorites ({fav_count})")
+                    } else {
+                        "Favorites".into()
+                    };
+                    if category_pill(
+                        ui,
+                        &fav_label,
+                        self.category_filter == CategoryFilter::Favorites,
+                    )
+                    .clicked()
+                    {
+                        self.category_filter = CategoryFilter::Favorites;
+                    }
+
+                    for cat in &categories {
+                        let active = matches!(&self.category_filter, CategoryFilter::Named(n) if n.eq_ignore_ascii_case(cat));
+                        Frame::NONE
+                            .fill(if active { ACCENT_SOFT } else { BG_CONTROL })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { ACCENT } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let lbl = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(cat)
+                                                .size(12.0)
+                                                .color(if active { ACCENT } else { TEXT_PRIMARY }),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    if lbl.clicked() {
+                                        self.category_filter = CategoryFilter::Named(cat.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new("x").size(10.5).color(TEXT_MUTED),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_text("Delete category")
+                                        .clicked()
+                                    {
+                                        remove_cat = Some(cat.clone());
+                                    }
+                                });
+                            });
+                    }
+
+                    if self.adding_category {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.new_category_input)
+                                .desired_width(110.0)
+                                .hint_text("Category name")
+                                .margin(Margin::symmetric(6, 2)),
+                        );
+                        resp.request_focus();
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.adding_category = false;
+                            self.new_category_input.clear();
+                        } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let val = self.new_category_input.trim().to_string();
+                            if !val.is_empty() {
+                                add_cat = Some(val);
+                            }
+                            self.adding_category = false;
+                            self.new_category_input.clear();
+                        }
+                    } else if ui
+                        .add(
+                            egui::Button::new(RichText::new("+ Category").size(11.5).color(TEXT_MUTED))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(12)),
+                        )
+                        .clicked()
+                    {
+                        self.adding_category = true;
+                    }
+                });
+            });
+
+        if let Some(cat) = add_cat {
+            if self.config.add_category(&cat) {
+                self.category_filter = CategoryFilter::Named(cat);
+                self.save_config();
+            }
+        }
+        if let Some(cat) = remove_cat {
+            self.config.remove_category(&cat);
+            if matches!(&self.category_filter, CategoryFilter::Named(n) if n.eq_ignore_ascii_case(&cat))
+            {
+                self.category_filter = CategoryFilter::All;
+            }
+            self.save_config();
+        }
+    }
+
     fn draw_banners(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.toasts.retain(|t| t.expires_at > now);
 
-        if self.jobs.is_empty() && self.toasts.is_empty() {
+        if self.available_update.is_none() && self.jobs.is_empty() && self.toasts.is_empty() {
             return;
         }
+
+        let mut open_update_url: Option<String> = None;
+        let mut dismiss_update = false;
 
         egui::TopBottomPanel::top("status_banners")
             .frame(
@@ -662,6 +954,48 @@ impl HarmonyApp {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+
+                if let Some(info) = &self.available_update {
+                    Frame::NONE
+                        .fill(ACCENT_SOFT)
+                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Update available: {} ({}) — you are on v{CURRENT_VERSION}",
+                                        info.name, info.tag_name
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Dismiss").clicked() {
+                                        dismiss_update = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Open Release")
+                                                    .size(12.0)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(0x06, 0x10, 0x18)),
+                                            )
+                                            .fill(ACCENT)
+                                            .corner_radius(CornerRadius::same(5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_update_url = Some(info.html_url.clone());
+                                    }
+                                });
+                            });
+                        });
+                }
+
                 for job in &self.jobs {
                     Frame::NONE
                         .fill(ACCENT_SOFT)
@@ -707,11 +1041,21 @@ impl HarmonyApp {
                     self.toasts.remove(i);
                 }
             });
+
+        if dismiss_update {
+            self.available_update = None;
+        }
+        if let Some(url) = open_update_url {
+            if let Err(err) = open_release_url(&url) {
+                self.push_toast(err, true);
+            }
+        }
     }
 
     fn draw_bottom_mixer(&mut self, ctx: &egui::Context, snapshot: &PlaybackSnapshot) {
         let mut device_changed = false;
         let mut vol_changed = false;
+        let mut exclusive_changed = false;
 
         egui::TopBottomPanel::bottom("bottom_mixer")
             .frame(
@@ -722,18 +1066,20 @@ impl HarmonyApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Left: dual device & volume mixer
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 6.0;
 
-                        // Primary row
+                        // Primary output row
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(72.0, 22.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.label(
-                                        RichText::new("Primary").size(12.5).strong().color(TEXT_MUTED),
+                                        RichText::new("Primary")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(TEXT_MUTED),
                                     );
                                 },
                             );
@@ -774,7 +1120,11 @@ impl HarmonyApp {
                             if icon_button(
                                 ui,
                                 IconKind::Speaker(!self.config.muted.0),
-                                if self.config.muted.0 { DANGER_RED } else { TEXT_PRIMARY },
+                                if self.config.muted.0 {
+                                    DANGER_RED
+                                } else {
+                                    TEXT_PRIMARY
+                                },
                                 "Mute / unmute primary output",
                             )
                             .clicked()
@@ -802,15 +1152,20 @@ impl HarmonyApp {
                                     .color(TEXT_MUTED),
                             );
 
-                            if icon_button(ui, IconKind::Restart, TEXT_MUTED, "Refresh audio devices")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                IconKind::Restart,
+                                TEXT_MUTED,
+                                "Refresh audio devices",
+                            )
+                            .clicked()
                             {
                                 self.devices = list_output_devices();
                                 self.push_toast("Refreshed audio devices.".into(), false);
                             }
                         });
 
-                        // Secondary row
+                        // Secondary output row
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(72.0, 22.0),
@@ -861,7 +1216,11 @@ impl HarmonyApp {
                             if icon_button(
                                 ui,
                                 IconKind::Speaker(!self.config.muted.1),
-                                if self.config.muted.1 { DANGER_RED } else { TEXT_PRIMARY },
+                                if self.config.muted.1 {
+                                    DANGER_RED
+                                } else {
+                                    TEXT_PRIMARY
+                                },
                                 "Mute / unmute secondary output",
                             )
                             .clicked()
@@ -891,7 +1250,6 @@ impl HarmonyApp {
                         });
                     });
 
-                    // Right: Global Pause / Resume & Stop All transport controls
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -915,10 +1273,14 @@ impl HarmonyApp {
                         .fill(if stop_active { DANGER_RED } else { BG_CONTROL })
                         .stroke(Stroke::new(
                             1.0_f32,
-                            if stop_active { DANGER_RED } else { BORDER_SUBTLE },
+                            if stop_active {
+                                DANGER_RED
+                            } else {
+                                BORDER_SUBTLE
+                            },
                         ))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(106.0, 46.0));
+                        .min_size(Vec2::new(98.0, 46.0));
                         if ui.add_enabled(stop_active, stop_btn).clicked() {
                             self.engine.stop_all();
                         }
@@ -958,9 +1320,39 @@ impl HarmonyApp {
                             },
                         ))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(106.0, 46.0));
+                        .min_size(Vec2::new(98.0, 46.0));
                         if ui.add_enabled(stop_active, pause_btn).clicked() {
                             self.engine.toggle_pause_all();
+                        }
+
+                        // Exclusive / Overlap playback mode toggle
+                        let excl = self.config.settings.exclusive_play;
+                        let mode_btn = egui::Button::new(
+                            RichText::new(if excl {
+                                "MODE\nSingle"
+                            } else {
+                                "MODE\nOverlap"
+                            })
+                            .size(11.0)
+                            .strong()
+                            .color(if excl { ACCENT } else { TEXT_PRIMARY }),
+                        )
+                        .fill(if excl { ACCENT_SOFT } else { BG_CONTROL })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if excl { ACCENT } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(82.0, 46.0));
+                        if ui
+                            .add(mode_btn)
+                            .on_hover_text(
+                                "Single: playing a clip stops others. Overlap: multiple clips play together.",
+                            )
+                            .clicked()
+                        {
+                            self.config.settings.exclusive_play = !excl;
+                            exclusive_changed = true;
                         }
                     });
                 });
@@ -982,6 +1374,11 @@ impl HarmonyApp {
             );
             self.save_config();
         }
+        if exclusive_changed {
+            self.engine
+                .set_exclusive_play(self.config.settings.exclusive_play);
+            self.save_config();
+        }
     }
 
     fn draw_clip_grid(&mut self, ctx: &egui::Context, snapshot: &PlaybackSnapshot) {
@@ -990,6 +1387,11 @@ impl HarmonyApp {
             .config
             .clips
             .iter()
+            .filter(|c| match &self.category_filter {
+                CategoryFilter::All => true,
+                CategoryFilter::Favorites => c.favorite,
+                CategoryFilter::Named(cat) => c.category.eq_ignore_ascii_case(cat),
+            })
             .filter(|c| query.is_empty() || c.name.to_ascii_lowercase().contains(&query))
             .map(|c| c.id)
             .collect();
@@ -998,6 +1400,8 @@ impl HarmonyApp {
         let mut move_action: Option<(u64, isize)> = None;
         let mut commit_rename: Option<(u64, String)> = None;
         let mut cancel_rename = false;
+        let mut toggle_fav: Option<u64> = None;
+        let mut toggle_loop: Option<u64> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(BG_CANVAS).inner_margin(Margin::same(16)))
@@ -1009,7 +1413,7 @@ impl HarmonyApp {
                 if filtered_ids.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("No clips match your search.")
+                            RichText::new("No clips match the current filter.")
                                 .size(14.0)
                                 .color(TEXT_MUTED),
                         );
@@ -1021,10 +1425,10 @@ impl HarmonyApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let avail = ui.available_width();
-                        let cols = ((avail / 340.0).floor() as usize).clamp(1, 4);
+                        let cols = ((avail / 380.0).floor() as usize).clamp(1, 3);
                         let spacing = 12.0;
                         let card_width =
-                            ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(240.0);
+                            ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).max(280.0);
 
                         egui::Grid::new("soundboard_grid")
                             .num_columns(cols)
@@ -1044,6 +1448,8 @@ impl HarmonyApp {
                                             &mut move_action,
                                             &mut commit_rename,
                                             &mut cancel_rename,
+                                            &mut toggle_fav,
+                                            &mut toggle_loop,
                                         );
                                     }
                                     if (idx + 1) % cols == 0 {
@@ -1067,6 +1473,21 @@ impl HarmonyApp {
             }
             self.renaming_clip = None;
         }
+        if let Some(id) = toggle_fav {
+            if let Some(clip) = self.config.clips.iter_mut().find(|c| c.id == id) {
+                clip.favorite = !clip.favorite;
+                self.save_config();
+            }
+        }
+        if let Some(id) = toggle_loop {
+            if let Some(clip) = self.config.clips.iter_mut().find(|c| c.id == id) {
+                clip.looped = !clip.looped;
+                let new_loop = clip.looped;
+                self.engine.set_clip_looped(id, new_loop);
+                self.sync_bridge_clips();
+                self.save_config();
+            }
+        }
         if let Some((id, delta)) = move_action {
             self.move_clip(id, delta);
         }
@@ -1077,14 +1498,14 @@ impl HarmonyApp {
 
     fn draw_empty_state(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() * 0.25).max(32.0));
+            ui.add_space((ui.available_height() * 0.22).max(32.0));
             Frame::NONE
                 .fill(BG_CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(40, 32))
                 .show(ui, |ui| {
-                    ui.set_max_width(420.0);
+                    ui.set_max_width(430.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("Your soundboard is empty")
@@ -1102,7 +1523,7 @@ impl HarmonyApp {
                         );
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
-                            ui.add_space(45.0);
+                            ui.add_space(50.0);
                             if ui
                                 .add(
                                     egui::Button::new(
@@ -1139,9 +1560,11 @@ impl HarmonyApp {
                         });
                         ui.add_space(14.0);
                         ui.label(
-                            RichText::new("Supports WAV, MP3, FLAC, OGG directly — other formats auto-convert via ffmpeg")
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                            RichText::new(
+                                "WAV, MP3, FLAC, OGG play natively — other formats auto-convert via ffmpeg",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                         );
                     });
                 });
@@ -1159,22 +1582,36 @@ impl HarmonyApp {
         move_action: &mut Option<(u64, isize)>,
         commit_rename: &mut Option<(u64, String)>,
         cancel_rename: &mut bool,
+        toggle_fav: &mut Option<u64>,
+        toggle_loop: &mut Option<u64>,
     ) {
         let status = state.map(|s| s.status).unwrap_or(ClipStatus::Stopped);
         let duration = Duration::from_millis(clip.duration_ms);
         let position = state.map(|s| s.position).unwrap_or(Duration::ZERO);
+        let clip_accent = clip
+            .color
+            .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+            .unwrap_or(ACCENT);
         let border_color = match status {
             ClipStatus::Playing => PLAYING_GREEN,
             ClipStatus::Paused => PAUSED_AMBER,
-            ClipStatus::Stopped => BORDER_SUBTLE,
+            ClipStatus::Stopped => clip
+                .color
+                .map(|[r, g, b]| Color32::from_rgb(r, g, b).linear_multiply(0.45))
+                .unwrap_or(BORDER_SUBTLE),
         };
-        let border_width = if status == ClipStatus::Stopped { 1.0_f32 } else { 1.5_f32 };
+        let border_width = if status == ClipStatus::Stopped {
+            1.0_f32
+        } else {
+            1.6_f32
+        };
         let is_renaming = self
             .renaming_clip
             .as_ref()
             .is_some_and(|(id, _)| *id == clip.id);
+        let spec = spec_for_clip(clip);
 
-        Frame::NONE
+        let frame_resp = Frame::NONE
             .fill(if status == ClipStatus::Playing {
                 BG_CARD_HOVER
             } else {
@@ -1182,26 +1619,34 @@ impl HarmonyApp {
             })
             .stroke(Stroke::new(border_width, border_color))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin {
+                left: 14,
+                right: 12,
+                top: 10,
+                bottom: 10,
+            })
             .show(ui, |ui| {
-                ui.set_width((width - 24.0).max(200.0));
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.set_width((width - 26.0).max(240.0));
+                ui.spacing_mut().item_spacing.y = 8.0;
 
-                // Header row: status dot, title, hotkey chip, reorder & remove
+                // Header row
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
 
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    let dot_color = match status {
-                        ClipStatus::Playing => PLAYING_GREEN,
-                        ClipStatus::Paused => PAUSED_AMBER,
-                        ClipStatus::Stopped => Color32::from_rgb(0x47, 0x52, 0x67),
-                    };
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.5, dot_color);
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_clip_icon(
+                        ui.painter(),
+                        icon_rect,
+                        clip.icon.as_deref().unwrap_or("wave"),
+                        if status == ClipStatus::Playing {
+                            PLAYING_GREEN
+                        } else {
+                            clip_accent
+                        },
+                    );
 
-                    let right_controls_w = 148.0;
-                    let title_w = (ui.available_width() - right_controls_w).max(60.0);
+                    let right_controls_w = 192.0;
+                    let title_w = (ui.available_width() - right_controls_w).max(56.0);
 
                     if is_renaming {
                         if let Some((_, ref mut draft)) = self.renaming_clip {
@@ -1240,16 +1685,16 @@ impl HarmonyApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = 2.0;
 
                         if icon_button(ui, IconKind::Close, TEXT_MUTED, "Remove clip").clicked() {
                             *remove_id = Some(clip.id);
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("v").size(10.0).color(TEXT_MUTED))
+                                egui::Button::new(RichText::new("v").size(9.5).color(TEXT_MUTED))
                                     .fill(Color32::TRANSPARENT)
-                                    .min_size(Vec2::new(16.0, 20.0)),
+                                    .min_size(Vec2::new(15.0, 20.0)),
                             )
                             .on_hover_text("Move down")
                             .clicked()
@@ -1258,14 +1703,42 @@ impl HarmonyApp {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("^").size(10.0).color(TEXT_MUTED))
+                                egui::Button::new(RichText::new("^").size(9.5).color(TEXT_MUTED))
                                     .fill(Color32::TRANSPARENT)
-                                    .min_size(Vec2::new(16.0, 20.0)),
+                                    .min_size(Vec2::new(15.0, 20.0)),
                             )
                             .on_hover_text("Move up")
                             .clicked()
                         {
                             *move_action = Some((clip.id, -1));
+                        }
+                        if icon_button(
+                            ui,
+                            IconKind::More,
+                            if self.customize_clip_id == Some(clip.id) {
+                                ACCENT
+                            } else {
+                                TEXT_MUTED
+                            },
+                            "Customize volume, trim, category, color & icon",
+                        )
+                        .clicked()
+                        {
+                            self.customize_clip_id = Some(clip.id);
+                        }
+                        if icon_button(
+                            ui,
+                            IconKind::Star(clip.favorite),
+                            if clip.favorite {
+                                PAUSED_AMBER
+                            } else {
+                                TEXT_MUTED
+                            },
+                            "Toggle favorite",
+                        )
+                        .clicked()
+                        {
+                            *toggle_fav = Some(clip.id);
                         }
 
                         // Hotkey chip
@@ -1274,13 +1747,13 @@ impl HarmonyApp {
                         let has_conflict = clip
                             .hotkey
                             .as_deref()
-                            .and_then(|s| crate::hotkeys::normalize_hotkey_spec(s).ok())
+                            .and_then(|s| normalize_hotkey_spec(s).ok())
                             .is_some_and(|norm| self.conflict_keys.contains(&norm));
 
                         let chip_text = if capturing {
-                            "Press key..."
+                            "Press..."
                         } else {
-                            clip.hotkey.as_deref().unwrap_or("Set Key")
+                            clip.hotkey.as_deref().unwrap_or("Key")
                         };
                         let chip_bg = if capturing {
                             ACCENT_SOFT
@@ -1297,8 +1770,8 @@ impl HarmonyApp {
                             BORDER_SUBTLE
                         };
                         let chip_resp = ui.add(
-                            egui::Button::new(
-                                RichText::new(chip_text).size(11.0).color(if capturing {
+                            egui::Button::new(RichText::new(chip_text).size(10.5).color(
+                                if capturing {
                                     ACCENT
                                 } else if has_conflict {
                                     DANGER_RED
@@ -1306,12 +1779,12 @@ impl HarmonyApp {
                                     TEXT_PRIMARY
                                 } else {
                                     TEXT_MUTED
-                                }),
-                            )
+                                },
+                            ))
                             .fill(chip_bg)
                             .stroke(Stroke::new(1.0_f32, chip_border))
                             .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(62.0, 22.0)),
+                            .min_size(Vec2::new(50.0, 21.0)),
                         );
                         if chip_resp.clicked() {
                             self.capture_target = if capturing {
@@ -1328,9 +1801,9 @@ impl HarmonyApp {
                     });
                 });
 
-                // Controls & Seek row
+                // Transport + Waveform seek bar row
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
 
                     let play_icon = if status == ClipStatus::Playing {
                         IconKind::Pause
@@ -1340,7 +1813,7 @@ impl HarmonyApp {
                     let play_fill = if status == ClipStatus::Playing {
                         PLAYING_GREEN
                     } else {
-                        ACCENT
+                        clip_accent
                     };
                     if transport_circle_button(
                         ui,
@@ -1355,77 +1828,340 @@ impl HarmonyApp {
                     )
                     .clicked()
                     {
-                        self.engine.toggle_play_pause(
-                            clip.id,
-                            clip.playback_path().to_path_buf(),
-                            duration,
-                        );
+                        self.engine.toggle_play_pause(clip.id, spec.clone());
                     }
 
-                    if transport_small_button(ui, IconKind::Restart, "Restart from 00:00").clicked()
-                    {
-                        self.engine.restart(
-                            clip.id,
-                            clip.playback_path().to_path_buf(),
-                            duration,
-                        );
+                    if transport_small_button(ui, IconKind::Restart, None, "Restart").clicked() {
+                        self.engine.restart(clip.id, spec.clone());
                     }
 
-                    if transport_small_button(ui, IconKind::Stop, "Stop").clicked() {
+                    if transport_small_button(ui, IconKind::Stop, None, "Stop").clicked() {
                         self.engine.stop_clip(clip.id);
                     }
 
+                    if transport_small_button(
+                        ui,
+                        IconKind::Loop,
+                        if clip.looped { Some(clip_accent) } else { None },
+                        "Toggle loop",
+                    )
+                    .clicked()
+                    {
+                        *toggle_loop = Some(clip.id);
+                    }
+
                     let total_secs = duration.as_secs_f64().max(0.01);
+                    let (trim_s_ms, trim_e_ms) = clip.effective_trim_ms();
                     let display_secs = self
                         .seek_drafts
                         .get(&clip.id)
                         .copied()
                         .unwrap_or_else(|| position.as_secs_f64().min(total_secs));
-                    let mut slider_val = display_secs;
 
-                    let time_text = format!(
-                        "{} / {}",
-                        format_duration(Duration::from_secs_f64(slider_val)),
-                        format_duration(duration)
+                    let bar_w = (ui.available_width() - 82.0).max(70.0);
+                    let wf_res = waveform_seek_bar(
+                        ui,
+                        bar_w,
+                        28.0,
+                        &clip.waveform,
+                        display_secs,
+                        total_secs,
+                        trim_s_ms as f64 / 1000.0,
+                        trim_e_ms as f64 / 1000.0,
+                        if status == ClipStatus::Playing {
+                            PLAYING_GREEN
+                        } else {
+                            clip_accent
+                        },
                     );
-                    let slider_w = (ui.available_width() - 88.0).max(60.0);
-
-                    let prev_spacing = ui.spacing().slider_width;
-                    ui.spacing_mut().slider_width = slider_w;
-                    let slider_resp = ui.add(
-                        egui::Slider::new(&mut slider_val, 0.0..=total_secs)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    );
-                    ui.spacing_mut().slider_width = prev_spacing;
-
-                    if slider_resp.dragged() {
-                        self.seek_drafts.insert(clip.id, slider_val);
-                    } else if slider_resp.drag_stopped()
-                        || (slider_resp.changed() && !slider_resp.dragged())
-                    {
-                        let target = Duration::from_secs_f64(slider_val);
+                    if let Some(drag_secs) = wf_res.dragging_secs {
+                        self.seek_drafts.insert(clip.id, drag_secs);
+                    } else if let Some(commit_secs) = wf_res.commit_secs {
                         self.seek_drafts.remove(&clip.id);
-                        self.engine.seek(
-                            clip.id,
-                            clip.playback_path().to_path_buf(),
-                            duration,
-                            target,
-                        );
-                    } else if self.seek_drafts.contains_key(&clip.id) && !slider_resp.dragged() {
+                        self.engine
+                            .seek(clip.id, spec.clone(), Duration::from_secs_f64(commit_secs));
+                    } else {
                         self.seek_drafts.remove(&clip.id);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let time_text = format!(
+                            "{} / {}",
+                            format_duration(Duration::from_secs_f64(display_secs)),
+                            format_duration(duration)
+                        );
                         ui.label(
                             RichText::new(time_text)
                                 .monospace()
-                                .size(11.0)
+                                .size(10.5)
                                 .color(TEXT_MUTED),
                         );
                     });
                 });
+
+                // Compact badge row when custom metadata exists
+                let has_vol = (clip.volume - 1.0).abs() > 0.01;
+                let has_trim = clip.is_trimmed();
+                let has_cat = !clip.category.is_empty();
+                if has_vol || has_trim || has_cat {
+                    let (trim_s_ms, trim_e_ms) = clip.effective_trim_ms();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if has_cat {
+                            small_tag(ui, &clip.category, BG_CONTROL, TEXT_MUTED);
+                        }
+                        if has_vol {
+                            small_tag(
+                                ui,
+                                &format!("{:.0}%", clip.volume * 100.0),
+                                ACCENT_SOFT,
+                                ACCENT,
+                            );
+                        }
+                        if has_trim {
+                            small_tag(
+                                ui,
+                                &format!(
+                                    "Trim {}-{}",
+                                    format_duration(Duration::from_millis(trim_s_ms)),
+                                    format_duration(Duration::from_millis(trim_e_ms))
+                                ),
+                                PAUSED_AMBER.linear_multiply(0.2),
+                                PAUSED_AMBER,
+                            );
+                        }
+                    });
+                }
             });
+
+        // Paint left custom color accent bar on card
+        if clip.color.is_some() {
+            let r = frame_resp.response.rect;
+            let stripe = Rect::from_min_max(
+                r.left_top() + Vec2::new(1.0, 6.0),
+                egui::Pos2::new(r.left() + 4.0, r.bottom() - 6.0),
+            );
+            ui.painter()
+                .rect_filled(stripe, CornerRadius::same(2), clip_accent);
+        }
+    }
+
+    fn draw_customize_modal(&mut self, ctx: &egui::Context) {
+        let Some(clip_id) = self.customize_clip_id else {
+            return;
+        };
+        let categories = self.config.all_categories();
+        let mut open = true;
+        let mut dirty = false;
+        let mut update_vol: Option<f32> = None;
+        let mut update_trim: Option<(Duration, Option<Duration>)> = None;
+        let mut update_loop: Option<bool> = None;
+
+        let Some(clip_idx) = self.config.clips.iter().position(|c| c.id == clip_id) else {
+            self.customize_clip_id = None;
+            return;
+        };
+        let clip_name = self.config.clips[clip_idx].name.clone();
+
+        egui::Window::new(format!("Customize: {clip_name}"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(430.0, 340.0))
+            .show(ctx, |ui| {
+                let clip = &mut self.config.clips[clip_idx];
+                ui.spacing_mut().item_spacing.y = 10.0;
+
+                // Per-clip volume
+                ui.label(RichText::new("Clip Volume").strong().color(ACCENT));
+                let mut vol_pct = (clip.volume * 100.0).round();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Slider::new(&mut vol_pct, 0.0..=200.0).suffix("%"))
+                        .changed()
+                    {
+                        clip.volume = (vol_pct / 100.0).clamp(0.0, 2.0);
+                        update_vol = Some(clip.volume);
+                        dirty = true;
+                    }
+                    if ui.small_button("100%").clicked() {
+                        clip.volume = 1.0;
+                        update_vol = Some(1.0);
+                        dirty = true;
+                    }
+                });
+
+                // Trim range
+                ui.label(RichText::new("Trim Range (seconds)").strong().color(ACCENT));
+                let total_s = (clip.duration_ms as f64 / 1000.0).max(0.1);
+                let mut start_s = clip.trim_start_ms as f64 / 1000.0;
+                let mut end_s = clip
+                    .trim_end_ms
+                    .unwrap_or(clip.duration_ms)
+                    .min(clip.duration_ms) as f64
+                    / 1000.0;
+                let mut trim_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Start:");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut start_s, 0.0..=total_s)
+                                .fixed_decimals(2)
+                                .suffix("s"),
+                        )
+                        .changed()
+                    {
+                        if start_s > end_s {
+                            end_s = start_s;
+                        }
+                        trim_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("End:  ");
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut end_s, 0.0..=total_s)
+                                .fixed_decimals(2)
+                                .suffix("s"),
+                        )
+                        .changed()
+                    {
+                        if end_s < start_s {
+                            start_s = end_s;
+                        }
+                        trim_changed = true;
+                    }
+                    if ui.small_button("Reset").clicked() {
+                        clip.trim_start_ms = 0;
+                        clip.trim_end_ms = None;
+                        update_trim = Some((Duration::ZERO, None));
+                        dirty = true;
+                    }
+                });
+                if trim_changed {
+                    clip.trim_start_ms = (start_s * 1000.0).round() as u64;
+                    clip.trim_end_ms = Some((end_s * 1000.0).round() as u64);
+                    update_trim = Some((
+                        Duration::from_millis(clip.trim_start_ms),
+                        clip.trim_end_ms.map(Duration::from_millis),
+                    ));
+                    dirty = true;
+                }
+
+                if ui.checkbox(&mut clip.looped, "Loop clip playback").changed() {
+                    update_loop = Some(clip.looped);
+                    dirty = true;
+                }
+
+                ui.separator();
+
+                // Category
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Category:").strong().color(ACCENT));
+                    let sel_text = if clip.category.is_empty() {
+                        "Uncategorized"
+                    } else {
+                        &clip.category
+                    };
+                    egui::ComboBox::from_id_salt("clip_category_combo")
+                        .width(180.0)
+                        .selected_text(sel_text)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut clip.category, String::new(), "Uncategorized")
+                                .clicked()
+                            {
+                                dirty = true;
+                            }
+                            for cat in &categories {
+                                if ui
+                                    .selectable_value(&mut clip.category, cat.clone(), cat)
+                                    .clicked()
+                                {
+                                    dirty = true;
+                                }
+                            }
+                        });
+                });
+
+                // Color swatches
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Color:").strong().color(ACCENT));
+                    for (label, rgb) in CLIP_COLOR_PALETTE {
+                        let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let selected = clip.color == Some(*rgb);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                        ui.painter().circle_filled(r.center(), 8.5, col);
+                        if selected {
+                            ui.painter().circle_stroke(
+                                r.center(),
+                                10.0,
+                                Stroke::new(1.8_f32, TEXT_PRIMARY),
+                            );
+                        }
+                        if resp.on_hover_text(*label).clicked() {
+                            clip.color = Some(*rgb);
+                            dirty = true;
+                        }
+                    }
+                    if ui.small_button("Default").clicked() {
+                        clip.color = None;
+                        dirty = true;
+                    }
+                });
+
+                // Icon selector
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Icon:").strong().color(ACCENT));
+                    for (id, label) in CLIP_ICONS {
+                        let selected = clip.icon.as_deref().unwrap_or("wave") == *id;
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(5),
+                            if selected { ACCENT_SOFT } else { BG_CONTROL },
+                        );
+                        ui.painter().rect_stroke(
+                            r,
+                            CornerRadius::same(5),
+                            Stroke::new(
+                                1.0_f32,
+                                if selected { ACCENT } else { BORDER_SUBTLE },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        paint_clip_icon(
+                            ui.painter(),
+                            r.shrink(4.0),
+                            id,
+                            if selected { ACCENT } else { TEXT_PRIMARY },
+                        );
+                        if resp.on_hover_text(*label).clicked() {
+                            clip.icon = Some((*id).to_string());
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+
+        if let Some(vol) = update_vol {
+            self.engine.set_clip_volume(clip_id, vol);
+        }
+        if let Some((s, e)) = update_trim {
+            self.engine.set_clip_trim(clip_id, s, e);
+        }
+        if let Some(l) = update_loop {
+            self.engine.set_clip_looped(clip_id, l);
+        }
+        if dirty {
+            self.sync_bridge_clips();
+            self.save_config();
+        }
+        if !open {
+            self.customize_clip_id = None;
+        }
     }
 
     fn draw_drag_overlay(&self, ctx: &egui::Context) {
@@ -1461,12 +2197,14 @@ impl HarmonyApp {
         }
         let mut open = self.show_url_modal;
         let mut submit = false;
+        let mut install_req: Option<ExternalTool> = None;
+
         egui::Window::new("Import Audio from URL")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(460.0, 170.0))
+            .fixed_size(Vec2::new(470.0, 175.0))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
                 ui.label(
@@ -1484,8 +2222,14 @@ impl HarmonyApp {
                 }
 
                 ui.horizontal(|ui| {
-                    tool_badge(ui, "yt-dlp / youtube-dl", self.tool_status.ytdlp.is_some());
+                    tool_badge(ui, "yt-dlp", self.tool_status.ytdlp.is_some());
+                    if self.tool_status.ytdlp.is_none() && ui.small_button("Install").clicked() {
+                        install_req = Some(ExternalTool::Ytdlp);
+                    }
                     tool_badge(ui, "ffmpeg", self.tool_status.ffmpeg.is_some());
+                    if self.tool_status.ffmpeg.is_none() && ui.small_button("Install").clicked() {
+                        install_req = Some(ExternalTool::Ffmpeg);
+                    }
                 });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1512,6 +2256,9 @@ impl HarmonyApp {
         if !open {
             self.show_url_modal = false;
         }
+        if let Some(tool) = install_req {
+            self.start_tool_install(tool, ctx);
+        }
         if submit {
             let url = self.url_input.clone();
             self.start_url_download(url, ctx);
@@ -1526,15 +2273,19 @@ impl HarmonyApp {
         let mut startup_dirty = false;
         let mut settings_dirty = false;
         let mut recheck = false;
+        let mut install_req: Option<ExternalTool> = None;
+        let mut do_export = false;
+        let mut do_import_mode: Option<bool> = None;
+        let mut do_update_check = false;
 
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(500.0, 380.0))
+            .fixed_size(Vec2::new(540.0, 480.0))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.spacing_mut().item_spacing.y = 9.0;
 
                 // Startup & tray
                 ui.label(RichText::new("Startup & System Tray").strong().color(ACCENT));
@@ -1583,7 +2334,23 @@ impl HarmonyApp {
 
                 ui.separator();
 
-                // External tools
+                // Profiles
+                ui.label(RichText::new("Soundboard Profiles").strong().color(ACCENT));
+                ui.horizontal(|ui| {
+                    if ui.button("Export Profile...").clicked() {
+                        do_export = true;
+                    }
+                    if ui.button("Import (Merge)...").clicked() {
+                        do_import_mode = Some(false);
+                    }
+                    if ui.button("Import (Replace)...").clicked() {
+                        do_import_mode = Some(true);
+                    }
+                });
+
+                ui.separator();
+
+                // External tools + one-click installer
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("External Tools").strong().color(ACCENT));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1597,7 +2364,7 @@ impl HarmonyApp {
                     tool_badge(ui, "ffmpeg", self.tool_status.ffmpeg.is_some());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ffmpeg_input)
-                            .desired_width(240.0)
+                            .desired_width(210.0)
                             .hint_text("Auto-detect from PATH"),
                     );
                     if ui.small_button("Browse").clicked() {
@@ -1607,13 +2374,24 @@ impl HarmonyApp {
                             recheck = true;
                         }
                     }
+                    if self.tool_status.ffmpeg.is_none()
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("Install").color(ACCENT))
+                                    .fill(ACCENT_SOFT),
+                            )
+                            .on_hover_text("Install Gyan.FFmpeg via winget")
+                            .clicked()
+                    {
+                        install_req = Some(ExternalTool::Ffmpeg);
+                    }
                 });
 
                 ui.horizontal(|ui| {
                     tool_badge(ui, "yt-dlp", self.tool_status.ytdlp.is_some());
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ytdlp_input)
-                            .desired_width(240.0)
+                            .desired_width(210.0)
                             .hint_text("Auto-detect (yt-dlp / youtube-dl)"),
                     );
                     if ui.small_button("Browse").clicked() {
@@ -1622,6 +2400,17 @@ impl HarmonyApp {
                             settings_dirty = true;
                             recheck = true;
                         }
+                    }
+                    if self.tool_status.ytdlp.is_none()
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("Install").color(ACCENT))
+                                    .fill(ACCENT_SOFT),
+                            )
+                            .on_hover_text("Install yt-dlp.yt-dlp via winget")
+                            .clicked()
+                    {
+                        install_req = Some(ExternalTool::Ytdlp);
                     }
                 });
 
@@ -1635,6 +2424,39 @@ impl HarmonyApp {
                     self.config.settings.ytdlp_path = yt_norm;
                     settings_dirty = true;
                 }
+
+                ui.separator();
+
+                // Updates
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Updates (Harmony v{CURRENT_VERSION})"))
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let btn = ui.add_enabled(
+                            !self.checking_update,
+                            egui::Button::new(if self.checking_update {
+                                "Checking..."
+                            } else {
+                                "Check Now"
+                            }),
+                        );
+                        if btn.clicked() {
+                            do_update_check = true;
+                        }
+                    });
+                });
+                if ui
+                    .checkbox(
+                        &mut self.config.settings.check_updates_on_startup,
+                        "Check GitHub Releases for updates on startup",
+                    )
+                    .changed()
+                {
+                    settings_dirty = true;
+                }
             });
 
         if !open {
@@ -1642,6 +2464,18 @@ impl HarmonyApp {
         }
         if recheck {
             self.recheck_tools();
+        }
+        if let Some(tool) = install_req {
+            self.start_tool_install(tool, ctx);
+        }
+        if do_export {
+            self.export_profile_dialog();
+        }
+        if let Some(replace) = do_import_mode {
+            self.import_profile_dialog(replace, ctx);
+        }
+        if do_update_check {
+            self.start_update_check(ctx, true);
         }
         if startup_dirty {
             if let Err(err) = startup::set_startup_enabled(
@@ -1689,7 +2523,10 @@ impl HarmonyApp {
                         TEXT_PRIMARY
                     }))
                     .fill(if capturing { ACCENT_SOFT } else { BG_CONTROL })
-                    .stroke(Stroke::new(1.0_f32, if capturing { ACCENT } else { BORDER_SUBTLE }))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if capturing { ACCENT } else { BORDER_SUBTLE },
+                    ))
                     .min_size(Vec2::new(150.0, 26.0)),
                 )
                 .clicked()
@@ -1705,7 +2542,6 @@ impl HarmonyApp {
 
 impl eframe::App for HarmonyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept window close so clicking 'X' hides to tray for low idle RAM.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.bridge.shutdown.load(Ordering::Relaxed)
             && self.config.settings.close_to_tray
@@ -1730,14 +2566,15 @@ impl eframe::App for HarmonyApp {
         }
 
         self.draw_top_bar(ctx);
+        self.draw_category_bar(ctx);
         self.draw_banners(ctx);
         self.draw_bottom_mixer(ctx, &snapshot);
         self.draw_clip_grid(ctx, &snapshot);
         self.draw_drag_overlay(ctx);
+        self.draw_customize_modal(ctx);
         self.draw_url_modal(ctx);
         self.draw_settings_modal(ctx);
 
-        // Event-driven repainting: 0 Hz when completely idle, ~15 Hz only while animating playback/jobs.
         if self.bridge.window_visible.load(Ordering::Relaxed) {
             if snapshot.any_playing || !self.jobs.is_empty() {
                 ctx.request_repaint_after(Duration::from_millis(66));
@@ -1761,214 +2598,28 @@ fn opt_non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_PANEL;
-    visuals.panel_fill = BG_CANVAS;
-    visuals.extreme_bg_color = BG_CARD;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_CONTROL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-    visuals.widgets.hovered.bg_fill = BG_CARD_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7));
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-    visuals.widgets.active.bg_fill = ACCENT_SOFT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.selection.bg_fill = ACCENT.linear_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    ctx.set_visuals(visuals);
+fn category_pill(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.0).color(if active {
+            ACCENT
+        } else {
+            TEXT_PRIMARY
+        }))
+        .fill(if active { ACCENT_SOFT } else { BG_CONTROL })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if active { ACCENT } else { BORDER_SUBTLE },
+        ))
+        .corner_radius(CornerRadius::same(12)),
+    )
 }
 
-fn tool_badge(ui: &mut egui::Ui, name: &str, found: bool) {
-    let (bg, fg, txt) = if found {
-        (
-            Color32::from_rgb(0x0F, 0x29, 0x22),
-            PLAYING_GREEN,
-            format!("{name}: OK"),
-        )
-    } else {
-        (DANGER_SOFT, DANGER_RED, format!("{name}: Missing"))
-    };
+fn small_tag(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     Frame::NONE
         .fill(bg)
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(txt).size(11.0).strong().color(fg));
+            ui.label(RichText::new(text).size(10.0).color(fg));
         });
-}
-
-#[derive(Clone, Copy)]
-enum IconKind {
-    Play,
-    Pause,
-    Stop,
-    Restart,
-    Close,
-    Speaker(bool),
-}
-
-fn paint_brand_mark(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(5), ACCENT_SOFT);
-    let bars = [(0.22, 0.35), (0.50, 0.72), (0.78, 0.48)];
-    for (fx, fh) in bars {
-        let x = rect.left() + rect.width() * fx;
-        let half = rect.height() * fh * 0.5;
-        painter.line_segment(
-            [Pos2::new(x, rect.center().y - half), Pos2::new(x, rect.center().y + half)],
-            Stroke::new(2.4_f32, ACCENT),
-        );
-    }
-}
-
-fn transport_circle_button(
-    ui: &mut egui::Ui,
-    icon: IconKind,
-    fill: Color32,
-    fg: Color32,
-    tooltip: &str,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let bg = if resp.hovered() {
-        fill.linear_multiply(1.12)
-    } else {
-        fill
-    };
-    ui.painter().circle_filled(rect.center(), 14.5, bg);
-    paint_icon(ui.painter(), rect.shrink(8.0), icon, fg);
-    resp.on_hover_text(tooltip)
-}
-
-fn transport_small_button(ui: &mut egui::Ui, icon: IconKind, tooltip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-    let bg = if resp.hovered() {
-        BG_CARD_HOVER
-    } else {
-        BG_CONTROL
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(6),
-        Stroke::new(1.0_f32, if resp.hovered() { ACCENT } else { BORDER_SUBTLE }),
-        StrokeKind::Inside,
-    );
-    paint_icon(ui.painter(), rect.shrink(7.0), icon, TEXT_PRIMARY);
-    resp.on_hover_text(tooltip)
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    icon: IconKind,
-    color: Color32,
-    tooltip: &str,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-    if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), BG_CONTROL);
-    }
-    paint_icon(ui.painter(), rect.shrink(5.0), icon, color);
-    resp.on_hover_text(tooltip)
-}
-
-fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Color32) {
-    let c = rect.center();
-    let r = rect.width().min(rect.height()) * 0.5;
-    match icon {
-        IconKind::Play => {
-            let pts = vec![
-                Pos2::new(c.x - r * 0.55, c.y - r * 0.85),
-                Pos2::new(c.x - r * 0.55, c.y + r * 0.85),
-                Pos2::new(c.x + r * 0.85, c.y),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-        }
-        IconKind::Pause => {
-            let w = r * 0.42;
-            let h = r * 0.82;
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x - r * 0.45, c.y), Vec2::new(w, h * 2.0)),
-                CornerRadius::same(1),
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + r * 0.45, c.y), Vec2::new(w, h * 2.0)),
-                CornerRadius::same(1),
-                color,
-            );
-        }
-        IconKind::Stop => {
-            painter.rect_filled(
-                Rect::from_center_size(c, Vec2::splat(r * 1.45)),
-                CornerRadius::same(2),
-                color,
-            );
-        }
-        IconKind::Restart => {
-            let steps = 16;
-            let start = std::f32::consts::FRAC_PI_4;
-            let end = start + std::f32::consts::TAU * 0.78;
-            let pts: Vec<Pos2> = (0..=steps)
-                .map(|i| {
-                    let a = start + (end - start) * (i as f32 / steps as f32);
-                    Pos2::new(c.x + a.cos() * r * 0.82, c.y + a.sin() * r * 0.82)
-                })
-                .collect();
-            painter.add(egui::Shape::line(pts, Stroke::new(1.7_f32, color)));
-            let tip = Pos2::new(c.x + start.cos() * r * 0.82, c.y + start.sin() * r * 0.82);
-            painter.circle_filled(tip, 1.8, color);
-        }
-        IconKind::Close => {
-            let d = r * 0.72;
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                Stroke::new(1.7_f32, color),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
-                Stroke::new(1.7_f32, color),
-            );
-        }
-        IconKind::Speaker(active) => {
-            let cone = vec![
-                Pos2::new(c.x - r * 0.85, c.y - r * 0.35),
-                Pos2::new(c.x - r * 0.35, c.y - r * 0.35),
-                Pos2::new(c.x + r * 0.15, c.y - r * 0.8),
-                Pos2::new(c.x + r * 0.15, c.y + r * 0.8),
-                Pos2::new(c.x - r * 0.35, c.y + r * 0.35),
-                Pos2::new(c.x - r * 0.85, c.y + r * 0.35),
-            ];
-            painter.add(egui::Shape::convex_polygon(cone, color, Stroke::NONE));
-            if active {
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + r * 0.52, c.y - r * 0.42),
-                        Pos2::new(c.x + r * 0.52, c.y + r * 0.42),
-                    ],
-                    Stroke::new(1.5_f32, color),
-                );
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + r * 0.85, c.y - r * 0.65),
-                        Pos2::new(c.x + r * 0.85, c.y + r * 0.65),
-                    ],
-                    Stroke::new(1.3_f32, color),
-                );
-            } else {
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x + r * 0.42, c.y - r * 0.42),
-                        Pos2::new(c.x + r * 0.92, c.y + r * 0.42),
-                    ],
-                    Stroke::new(1.7_f32, color),
-                );
-            }
-        }
-    }
 }

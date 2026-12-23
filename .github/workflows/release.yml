@@ -10,11 +10,35 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  build:
+    name: Build (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target_label: windows-x86_64
+            is_windows: true
+          - os: ubuntu-latest
+            target_label: linux-x86_64
+            is_windows: false
+          - os: macos-latest
+            target_label: macos-arm64
+            is_windows: false
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libxdo-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev pkg-config
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -25,42 +49,77 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package release asset and checksum
+      - name: Package Windows binary
+        if: matrix.is_windows
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           if (-not $tag -or $tag -eq "main") { $tag = "dev" }
-          $asset = "Harmony-$tag-windows-x86_64.exe"
-          Copy-Item "target\release\harmony.exe" $asset
-          $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLower()
-          "$hash  $asset" | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
-          "ASSET_NAME=$asset" >> $env:GITHUB_ENV
-          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          $asset = "Harmony-$tag-${{ matrix.target_label }}.exe"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\harmony.exe" "dist\$asset"
+
+      - name: Package Unix archive
+        if: ${{ !matrix.is_windows }}
+        shell: bash
+        run: |
+          tag="${{ github.ref_name }}"
+          if [ -z "$tag" ] || [ "$tag" = "main" ]; then tag="dev"; fi
+          asset="Harmony-${tag}-${{ matrix.target_label }}.tar.gz"
+          mkdir -p dist staging
+          cp target/release/harmony README.md LICENSE staging/
+          tar -czf "dist/${asset}" -C staging harmony README.md LICENSE
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target_label }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum Harmony-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $lines = @(
-            "## Harmony $env:RELEASE_TAG",
-            "",
-            "A fast, low-idle-RAM native Rust software soundboard for Windows.",
-            "",
-            "### Highlights",
-            "- **Native Dark Studio GUI (eframe/egui):** Responsive card grid, search filter, inline clip rename, reorder controls, and drag-and-drop file import.",
-            "- **Global Hotkeys (Windows RegisterHotKey):** Per-clip Play, global Pause/Resume All, and global Stop All with click-to-record UI and duplicate-shortcut conflict detection.",
-            "- **Clip Seeking:** Interactive per-clip scrubber synced across primary and secondary outputs while playing, paused, or stopped.",
-            '- **ffmpeg Auto-Conversion:** Non-native formats (m4a, opus, webm, mp4, mkv, aac, wma, etc.) auto-convert in the background to seekable FLAC in `Documents/Harmony/cache/`.',
-            '- **yt-dlp / youtube-dl Integration:** Import audio directly from a URL (`--no-playlist`) into `Documents/Harmony/downloads/`.',
-            '- **System Tray, Windows Startup & Low Idle RAM:** Lazy dual-output audio playback (streams released when idle), 0 Hz idle GUI repainting, optional Start with Windows (`--minimized`), close-to-tray, and working-set trim on hide.',
-            '- **Config Migration:** Existing v0.1.4 `Documents/Harmony/harmony.ron` configs migrate automatically.',
-            "",
-            "### Verification",
-            'Built from source and unit-tested on `windows-latest` via GitHub Actions. Check `SHA256SUMS.txt` to verify the download.'
-          )
-          $lines -join "`n" | Out-File -FilePath "release_notes.md" -Encoding utf8
-          gh release create $env:RELEASE_TAG $env:ASSET_NAME SHA256SUMS.txt `
-            --title "Harmony $env:RELEASE_TAG" `
+          TAG="${{ github.ref_name }}"
+          cat > release_notes.md <<EOF
+          ## Harmony ${TAG}
+
+          A fast, low-idle-RAM native Rust software soundboard for Windows, Linux, and macOS.
+
+          ### What's New in ${TAG}
+          - **Per-clip Volume & Trim:** Boost/attenuate clips (0–200%) and trim start/end playback bounds cleanly inside each clip's Customize dialog.
+          - **Categories & Favorites:** Organize clips into custom category tabs plus a dedicated Favorites tab.
+          - **Loop Mode & Exclusive-Play:** Per-clip seamless looping and a global Single vs. Overlap playback mode toggle.
+          - **Waveform Preview Seek Bar:** Single-pass 48-bin peak waveform seek bar with hover time preview and trim boundary markers.
+          - **Custom Clip Colors & Icons:** 8 studio accent swatches and 9 crisp vector icons per clip.
+          - **Profile Export / Import:** Save and share soundboard packs (merge or replace mode with missing-file reporting).
+          - **One-Click External Tool Installer:** Install missing \`ffmpeg\` / \`yt-dlp\` directly from Settings via \`winget\` (with fresh PATH detection).
+          - **GitHub Releases Auto-Update Checker:** Non-blocking startup & manual update check linking straight to the latest release.
+          - **Multi-OS CI Release Builds:** Automated builds for Windows (\`x86_64\`), Linux (\`x86_64\`), and macOS (\`arm64\`).
+
+          ### Assets
+          Verify downloads using \`SHA256SUMS.txt\`.
+          EOF
+          gh release create "${TAG}" artifacts/* \
+            --title "Harmony ${TAG}" \
             --notes-file release_notes.md

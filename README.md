@@ -6,13 +6,14 @@
 
 ## Features
 - **Native dark studio GUI (`eframe`/`egui`)** with responsive card grid, search filter, inline clip rename, drag-and-drop file import, and reorder controls.
-- **Dual output devices** (Primary + optional Secondary / Mic virtual cable) with independent volume and mute controls.
+- **Waveform seek bar & clip customization:** interactive 48-bin waveform preview with hover timestamp, trim start/end markers, per-clip volume (0–200%), loop toggle, 8 accent colors, and 9 vector icons.
+- **Categories, favorites & profiles:** organize clips into custom category tabs and Favorites, and export/import soundboard profiles (merge or replace).
+- **Dual output devices** (Primary + optional Secondary / Mic virtual cable) with independent volume/mute controls and **Single vs. Overlap** playback mode.
 - **Low idle RAM:** lazy streaming audio via `rodio` (streams open only during playback and drop immediately when idle), event-driven GUI repainting (0 Hz idle), and working-set trimming when hidden to the system tray.
 - **System tray & Windows startup:** optional **Start with Windows**, **Start minimized to tray** (`--minimized`), and **Close button hides to tray** right in Settings.
 - **Global hotkeys (`RegisterHotKey`):** per-clip play, global Pause/Resume All, and global Stop All with click-to-record UI and duplicate-shortcut conflict detection.
-- **Seeking:** interactive per-clip scrubber synchronized across both outputs while playing, paused, or stopped.
-- **`ffmpeg` auto-conversion:** non-native formats (`m4a`, `opus`, `webm`, `mp4`, `mkv`, `aac`, `wma`, etc.) auto-convert in the background to seekable FLAC in `Documents/Harmony/cache/`.
-- **`yt-dlp` / `youtube-dl` import:** download audio directly from a URL (`--no-playlist`) into `Documents/Harmony/downloads/`.
+- **`ffmpeg` auto-conversion & `yt-dlp` import:** non-native formats (`m4a`, `opus`, `webm`, `mp4`, `mkv`, `aac`, `wma`, etc.) auto-convert to seekable FLAC; download audio from URLs (`--no-playlist`); one-click installer via `winget` in Settings.
+- **Auto-update checker:** checks GitHub Releases on startup or on demand from Settings.
 
 ## Supported Platforms
 | OS            | Support |
@@ -21,7 +22,7 @@
 | Linux         | 🆗 |
 | MacOS         | 🆗 |
 
-✅ = Tested and working 🆗 = Untested (startup registry toggle & working-set trim are Windows-only)
+✅ = Tested and working 🆗 = Built in CI (startup registry toggle, working-set trim & `winget` installer are Windows-only)
 
 ## Supported Codecs
 | Codec         | Playback | Duration | Seeking |
@@ -31,7 +32,7 @@
 | FLAC          | ✅ | ✅ | ✅ |
 | Vorbis (OGG)  | ✅ | ✅ | ✅ |
 
-Additional audio/video formats are converted automatically via `ffmpeg` (auto-detected on `PATH` or configurable in Settings).
+Additional audio/video formats are converted automatically via `ffmpeg` (auto-detected on `PATH`, installable via one click on Windows, or configurable in Settings).
 
 ## 1.0 Roadmap
 | Feature                | Completed |
@@ -43,18 +44,18 @@ Additional audio/video formats are converted automatically via `ffmpeg` (auto-de
 | ffmpeg auto conversion | ✅ |
 | Seeking in clip        | ✅ |
 
-## Future Roadmap (1.1+)
+## 1.1 Roadmap
 | Feature                                          | Completed |
 | ------------------------------------------------ |:---------:|
-| Per-clip volume & trim (start/end range)         | ❌ |
-| Categories / pages & clip favorites              | ❌ |
-| Loop mode & exclusive-play (single vs overlap)   | ❌ |
-| Waveform preview on the seek bar                 | ❌ |
-| Custom clip colors & icons                       | ❌ |
-| Soundboard profile export / import               | ❌ |
-| One-click `ffmpeg` & `yt-dlp` installer helper   | ❌ |
-| GitHub Releases auto-update checker              | ❌ |
-| Linux & macOS CI release builds                  | ❌ |
+| Per-clip volume & trim (start/end range)         | ✅ |
+| Categories / pages & clip favorites              | ✅ |
+| Loop mode & exclusive-play (single vs overlap)   | ✅ |
+| Waveform preview on the seek bar                 | ✅ |
+| Custom clip colors & icons                       | ✅ |
+| Soundboard profile export / import               | ✅ |
+| One-click `ffmpeg` & `yt-dlp` installer helper   | ✅ |
+| GitHub Releases auto-update checker              | ✅ |
+| Linux & macOS CI release builds                  | ✅ |
 
 ## Mic Injection
 To inject audio into your microphone for voice applications, select a virtual audio device as the **Secondary (Mic / Out 2)** output:
@@ -66,7 +67,7 @@ Harmony works out of the box for WAV, MP3, FLAC, and OGG files. For extra featur
 - **ffmpeg** (auto-conversion for `m4a`, `opus`, `webm`, `mp4`, etc.)
 - **yt-dlp** (or `youtube-dl`) for URL importing
 
-Paths are auto-detected from `PATH` or can be customized in **Settings → External Tools**.
+On Windows, click **Install** right inside **Settings → External Tools** (uses `winget`), or set custom binary paths manually.
 
 ## Building & Testing
 Requires stable Rust (2021 edition — no nightly toolchain required):
@@ -82,4 +83,4 @@ Pass `--minimized` to launch straight into the system tray:
 target\release\harmony.exe --minimized
 ```
 
-Config, cache, and downloads are stored in `Documents/Harmony/`. Existing v0.1.4 `harmony.ron` files migrate automatically.
+Config, cache, and downloads are stored in `Documents/Harmony/`. Existing v0.1.4 and v1.0 `harmony.ron` files migrate automatically.

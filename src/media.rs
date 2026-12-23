@@ -13,6 +13,48 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const NATIVE_EXTENSIONS: &[&str] = &["wav", "mp3", "flac", "ogg"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalTool {
+    Ffmpeg,
+    Ytdlp,
+}
+
+impl ExternalTool {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ExternalTool::Ffmpeg => "ffmpeg",
+            ExternalTool::Ytdlp => "yt-dlp",
+        }
+    }
+}
+
+pub fn install_tool_command(tool: ExternalTool) -> (&'static str, Vec<&'static str>) {
+    match tool {
+        ExternalTool::Ffmpeg => (
+            "winget",
+            vec![
+                "install",
+                "--id",
+                "Gyan.FFmpeg",
+                "-e",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ],
+        ),
+        ExternalTool::Ytdlp => (
+            "winget",
+            vec![
+                "install",
+                "--id",
+                "yt-dlp.yt-dlp",
+                "-e",
+                "--accept-package-agreements",
+                "--accept-source-agreements",
+            ],
+        ),
+    }
+}
+
 pub fn is_native_format(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -23,6 +65,35 @@ pub fn is_native_format(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn extra_windows_search_dirs() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let mut dirs = Vec::new();
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local_app_data).join(r"Microsoft\WinGet\Links"));
+    }
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
+        if let Ok(p) = key.get_value::<String, _>("Path") {
+            dirs.extend(std::env::split_paths(&p));
+        }
+    }
+    if let Ok(key) = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+    {
+        if let Ok(p) = key.get_value::<String, _>("Path") {
+            dirs.extend(std::env::split_paths(&p));
+        }
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn extra_windows_search_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub fn find_binary(override_path: Option<&str>, names: &[&str]) -> Option<PathBuf> {
     if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(custom);
@@ -31,25 +102,25 @@ pub fn find_binary(override_path: Option<&str>, names: &[&str]) -> Option<PathBu
         }
     }
 
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-
-    let path_var = std::env::var_os("PATH");
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = exe_dir {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
         dirs.push(dir);
     }
-    if let Some(pv) = path_var {
+    if let Some(pv) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&pv));
     }
+    dirs.extend(extra_windows_search_dirs());
 
     for name in names {
-        let candidates: Vec<String> = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
-            vec![format!("{name}.exe"), (*name).to_string()]
-        } else {
-            vec![(*name).to_string()]
-        };
+        let candidates: Vec<String> =
+            if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+                vec![format!("{name}.exe"), (*name).to_string()]
+            } else {
+                vec![(*name).to_string()]
+            };
 
         for dir in &dirs {
             for cand in &candidates {
@@ -62,6 +133,50 @@ pub fn find_binary(override_path: Option<&str>, names: &[&str]) -> Option<PathBu
     }
 
     None
+}
+
+#[cfg(windows)]
+pub fn install_external_tool(tool: ExternalTool) -> Result<String, String> {
+    let winget = find_binary(None, &["winget"])
+        .ok_or_else(|| "winget not found. Install App Installer from Microsoft Store.".to_string())?;
+    let (_cmd, raw_args) = install_tool_command(tool);
+    let args: Vec<OsString> = raw_args.into_iter().map(OsString::from).collect();
+    let out = run_hidden(&winget, &args)?;
+    let code = out.status.code().unwrap_or(-1);
+    // 0x8A15002B (-1978335189): package already installed / no applicable upgrade found.
+    if out.status.success() || code == -1978335189 {
+        let bin_names: &[&str] = match tool {
+            ExternalTool::Ffmpeg => &["ffmpeg"],
+            ExternalTool::Ytdlp => &["yt-dlp", "youtube-dl"],
+        };
+        if find_binary(None, bin_names).is_some() {
+            Ok(format!("{} is installed and ready.", tool.display_name()))
+        } else {
+            Ok(format!(
+                "{} installation finished. Click Re-check in Settings if not detected yet.",
+                tool.display_name()
+            ))
+        }
+    } else {
+        Err(format!(
+            "Failed to install {}: {}",
+            tool.display_name(),
+            snippet(if out.stderr.is_empty() {
+                &out.stdout
+            } else {
+                &out.stderr
+            })
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn install_external_tool(tool: ExternalTool) -> Result<String, String> {
+    let hint = match tool {
+        ExternalTool::Ffmpeg => "Install ffmpeg with your package manager (e.g. `brew install ffmpeg` or `sudo apt install ffmpeg`).",
+        ExternalTool::Ytdlp => "Install yt-dlp with your package manager (e.g. `brew install yt-dlp` or `pip install yt-dlp`).",
+    };
+    Err(hint.to_string())
 }
 
 pub fn build_ffmpeg_convert_args(input: &Path, output: &Path) -> Vec<OsString> {
@@ -171,8 +286,7 @@ pub fn convert_to_flac(
     ffmpeg_override: Option<&str>,
 ) -> Result<PathBuf, String> {
     let ffmpeg = find_binary(ffmpeg_override, &["ffmpeg"]).ok_or_else(|| {
-        "ffmpeg not found. Install ffmpeg or set its path in Settings to import non-native formats."
-            .to_string()
+        "ffmpeg not found. Click Install in Settings → External Tools to install it.".to_string()
     })?;
 
     fs::create_dir_all(cache_dir)
@@ -205,7 +319,7 @@ pub fn download_from_url(
 ) -> Result<(String, PathBuf), String> {
     let clean_url = validate_download_url(url)?;
     let bin = find_binary(ytdlp_override, &["yt-dlp", "youtube-dl"]).ok_or_else(|| {
-        "yt-dlp / youtube-dl not found. Install yt-dlp or set its path in Settings.".to_string()
+        "yt-dlp / youtube-dl not found. Click Install in Settings → External Tools.".to_string()
     })?;
     let ffmpeg = find_binary(ffmpeg_override, &["ffmpeg"]);
     fs::create_dir_all(downloads_dir).map_err(|e| {
@@ -282,7 +396,10 @@ mod tests {
     fn test_build_ffmpeg_convert_args() {
         let args = build_ffmpeg_convert_args(Path::new("in.webm"), Path::new("out.flac"));
         let strs: Vec<_> = args.iter().map(|s| s.to_string_lossy().to_string()).collect();
-        assert_eq!(strs, vec!["-y", "-i", "in.webm", "-vn", "-c:a", "flac", "out.flac"]);
+        assert_eq!(
+            strs,
+            vec!["-y", "-i", "in.webm", "-vn", "-c:a", "flac", "out.flac"]
+        );
     }
 
     #[test]
@@ -297,6 +414,16 @@ mod tests {
         assert!(strs.contains(&"--ffmpeg-location".to_string()));
         let sep = strs.iter().position(|s| s == "--").unwrap();
         assert_eq!(strs[sep + 1], "https://youtu.be/abc");
+    }
+
+    #[test]
+    fn test_install_tool_command_args() {
+        let (cmd, args) = install_tool_command(ExternalTool::Ffmpeg);
+        assert_eq!(cmd, "winget");
+        assert!(args.contains(&"Gyan.FFmpeg"));
+        let (cmd2, args2) = install_tool_command(ExternalTool::Ytdlp);
+        assert_eq!(cmd2, "winget");
+        assert!(args2.contains(&"yt-dlp.yt-dlp"));
     }
 
     #[test]
