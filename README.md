@@ -43,6 +43,19 @@ Additional audio/video formats are converted automatically via `ffmpeg` (auto-de
 | ffmpeg auto conversion | ✅ |
 | Seeking in clip        | ✅ |
 
+## Future Roadmap (1.1+)
+| Feature                                          | Completed |
+| ------------------------------------------------ |:---------:|
+| Per-clip volume & trim (start/end range)         | ❌ |
+| Categories / pages & clip favorites              | ❌ |
+| Loop mode & exclusive-play (single vs overlap)   | ❌ |
+| Waveform preview on the seek bar                 | ❌ |
+| Custom clip colors & icons                       | ❌ |
+| Soundboard profile export / import               | ❌ |
+| One-click `ffmpeg` & `yt-dlp` installer helper   | ❌ |
+| GitHub Releases auto-update checker              | ❌ |
+| Linux & macOS CI release builds                  | ❌ |
+
 ## Mic Injection
 To inject audio into your microphone for voice applications, select a virtual audio device as the **Secondary (Mic / Out 2)** output:
 - https://vb-audio.com/Cable/
