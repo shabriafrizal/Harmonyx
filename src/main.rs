@@ -17,18 +17,66 @@ use hotkeys::HotkeyService;
 use single_instance::SingleInstance;
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, RwLock};
-use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
-fn build_tray_icon() -> Option<(
-    tray_icon::TrayIcon,
-    tray_icon::menu::MenuId,
-    tray_icon::menu::MenuId,
-    tray_icon::menu::MenuId,
-    tray_icon::menu::MenuId,
-)> {
+#[cfg(windows)]
+const SHOW_WINDOW_EVENT_NAME: &str = "Local\\HarmonyShowWindowEvent";
+
+#[cfg(windows)]
+fn signal_existing_instance() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    let name: Vec<u16> = OsStr::new(SHOW_WINDOW_EVENT_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let handle = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !handle.is_null() {
+            SetEvent(handle);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_show_window_listener(proxy: EventLoopProxy<AppUserEvent>) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+    let name: Vec<u16> = OsStr::new(SHOW_WINDOW_EVENT_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) } as usize;
+    if handle == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("harmony-single-instance".into())
+        .spawn(move || loop {
+            let res = unsafe { WaitForSingleObject(handle as _, INFINITE) };
+            if res == 0 {
+                if proxy.send_event(AppUserEvent::ShowWindow).is_err() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        });
+}
+
+#[cfg(not(windows))]
+fn signal_existing_instance() {}
+
+#[cfg(not(windows))]
+fn spawn_show_window_listener(_proxy: EventLoopProxy<AppUserEvent>) {}
+
+fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
     let bytes = include_bytes!("../res/logo.png");
     let img = image::load_from_memory(bytes)
         .ok()?
@@ -38,10 +86,10 @@ fn build_tray_icon() -> Option<(
     let icon = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()?;
 
     let menu = Menu::new();
-    let show = MenuItem::new("Show / Hide", true, None);
-    let pause = MenuItem::new("Pause / Resume", true, None);
-    let stop = MenuItem::new("Stop All", true, None);
-    let quit = MenuItem::new("Quit Harmony", true, None);
+    let show = MenuItem::with_id("show", "Show / Hide", true, None);
+    let pause = MenuItem::with_id("pause", "Pause / Resume", true, None);
+    let stop = MenuItem::with_id("stop", "Stop All", true, None);
+    let quit = MenuItem::with_id("quit", "Quit Harmony", true, None);
     let _ = menu.append(&show);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&pause);
@@ -49,57 +97,42 @@ fn build_tray_icon() -> Option<(
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit);
 
-    let tray = TrayIconBuilder::new()
+    TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("Harmony Soundboard")
         .with_icon(icon)
         .build()
-        .ok()?;
-    Some((
-        tray,
-        show.id().clone(),
-        pause.id().clone(),
-        stop.id().clone(),
-        quit.id().clone(),
-    ))
+        .ok()
 }
 
-fn spawn_tray_listener(
-    proxy: EventLoopProxy<AppUserEvent>,
-    show_id: tray_icon::menu::MenuId,
-    pause_id: tray_icon::menu::MenuId,
-    stop_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
-) {
-    let tray_rx = TrayIconEvent::receiver().clone();
-    let menu_rx = MenuEvent::receiver().clone();
-    let _ = std::thread::Builder::new()
-        .name("harmony-tray".into())
-        .spawn(move || loop {
-            while let Ok(ev) = tray_rx.try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                {
-                    let _ = proxy.send_event(AppUserEvent::TrayToggleWindow);
-                }
-            }
-            while let Ok(ev) = menu_rx.try_recv() {
-                if ev.id == show_id {
-                    let _ = proxy.send_event(AppUserEvent::TrayToggleWindow);
-                } else if ev.id == pause_id {
-                    let _ = proxy.send_event(AppUserEvent::TrayPauseResume);
-                } else if ev.id == stop_id {
-                    let _ = proxy.send_event(AppUserEvent::TrayStopAll);
-                } else if ev.id == quit_id {
-                    let _ = proxy.send_event(AppUserEvent::TrayQuit);
-                    return;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        });
+fn install_tray_handlers(proxy: EventLoopProxy<AppUserEvent>) {
+    let tray_proxy = proxy.clone();
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = ev
+        {
+            let _ = tray_proxy.send_event(AppUserEvent::TrayToggleWindow);
+        }
+    }));
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| match ev.id.0.as_str() {
+        "show" => {
+            let _ = proxy.send_event(AppUserEvent::TrayToggleWindow);
+        }
+        "pause" => {
+            let _ = proxy.send_event(AppUserEvent::TrayPauseResume);
+        }
+        "stop" => {
+            let _ = proxy.send_event(AppUserEvent::TrayStopAll);
+        }
+        "quit" => {
+            let _ = proxy.send_event(AppUserEvent::TrayQuit);
+        }
+        _ => {}
+    }));
 }
 
 fn main() {
@@ -108,6 +141,7 @@ fn main() {
         return;
     };
     if !instance.is_single() {
+        signal_existing_instance();
         return;
     }
 
@@ -118,6 +152,7 @@ fn main() {
         return;
     };
     let proxy = event_loop.create_proxy();
+    spawn_show_window_listener(proxy.clone());
 
     let engine = AudioEngine::new(
         config.primary_device.clone(),
@@ -136,10 +171,8 @@ fn main() {
     let (hotkeys, hk_warn) =
         HotkeyService::start(engine.clone(), Arc::clone(&clip_lookup), record_tx, wake_ui);
 
-    let tray_icon = build_tray_icon().map(|(tray, s, p, st, q)| {
-        spawn_tray_listener(proxy.clone(), s, p, st, q);
-        tray
-    });
+    install_tray_handlers(proxy.clone());
+    let tray_icon = build_tray_icon();
 
     let mut app = HarmonyApp::new(
         proxy,
@@ -156,4 +189,8 @@ fn main() {
         startup::trim_working_set();
     }
     let _ = event_loop.run_app(&mut app);
+    drop(app);
+    drop(instance);
+    // Guarantee detached background threads (e.g. startup update check) cannot keep the process alive after Quit.
+    std::process::exit(0);
 }

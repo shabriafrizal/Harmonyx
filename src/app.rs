@@ -31,6 +31,7 @@ use winit::window::{Window, WindowId};
 #[derive(Clone, Debug)]
 pub enum AppUserEvent {
     Wake,
+    ShowWindow,
     TrayToggleWindow,
     TrayPauseResume,
     TrayStopAll,
@@ -152,6 +153,7 @@ enum HitAction {
     MoveClip(u64, isize),
     DeleteClip(u64),
     FocusTextField(TextField),
+    QuitApp,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +294,7 @@ pub struct HarmonyApp {
     start_hidden: bool,
     initial_trim_done: bool,
     was_animating: bool,
+    quit_requested: bool,
 }
 
 impl HarmonyApp {
@@ -369,6 +372,7 @@ impl HarmonyApp {
             start_hidden,
             initial_trim_done: false,
             was_animating: false,
+            quit_requested: false,
         };
 
         if let Some(w) = hk_warn {
@@ -430,6 +434,16 @@ impl HarmonyApp {
         self.window = None;
         self.fonts.clear_cache();
         startup::trim_working_set();
+    }
+
+    fn quit_app(&mut self, event_loop: &ActiveEventLoop) {
+        self._tray_icon = None;
+        self.surface = None;
+        self.context = None;
+        self.window = None;
+        self.hotkeys.shutdown();
+        self.engine.shutdown();
+        event_loop.exit();
     }
 
     fn push_toast(&mut self, message: String, is_error: bool) {
@@ -1193,6 +1207,9 @@ impl HarmonyApp {
             HitAction::FocusTextField(f) => {
                 self.focused_field = f;
             }
+            HitAction::QuitApp => {
+                self.quit_requested = true;
+            }
         }
         self.request_redraw();
     }
@@ -1391,15 +1408,15 @@ impl HarmonyApp {
         let badge = Rect::new(area.x + 16.0, area.y + 16.0, 34.0, 34.0);
         c.fill_rounded_rect(badge, 9.0, t.accent);
         draw_icon(c, badge.shrink(7.0), Icon::BrandWave, Color::WHITE);
-        self.fonts.draw_text(c, badge.right() + 10.0, area.y + 21.0, "Harmony", 17.0, true, t.text_primary);
+        self.fonts.draw_text_centered_y(c, badge.right() + 10.0, badge.cy(), "Harmony", 17.0, true, t.text_primary);
         let ver_txt = format!("v{CURRENT_VERSION}");
         let vw = self.fonts.measure(&ver_txt, 10.0, false) + 12.0;
-        let ver_rect = Rect::new(area.right() - vw - 14.0, area.y + 24.0, vw, 18.0);
+        let ver_rect = Rect::new(area.right() - vw - 14.0, badge.cy() - 9.0, vw, 18.0);
         c.fill_rounded_rect(ver_rect, 9.0, t.bg_control);
-        self.fonts.draw_text(c, ver_rect.x + 6.0, ver_rect.y + 3.0, &ver_txt, 10.0, false, t.text_secondary);
+        self.fonts.draw_text_centered(c, ver_rect, &ver_txt, 10.0, false, t.text_secondary);
 
         let mut y = area.y + 72.0;
-        self.fonts.draw_text(c, area.x + 16.0, y, "LIBRARY", 10.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, area.x + 16.0, y + 6.0, "LIBRARY", 10.5, true, t.text_secondary);
         y += 22.0;
 
         let all_count = self.config.clips.len();
@@ -1415,7 +1432,7 @@ impl HarmonyApp {
         self.hits.push(HitZone { rect: fav_rect, action: HitAction::NavFavorites });
         y += 50.0;
 
-        self.fonts.draw_text(c, area.x + 16.0, y, "CATEGORIES", 10.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, area.x + 16.0, y + 6.0, "CATEGORIES", 10.5, true, t.text_secondary);
         y += 22.0;
 
         let cats = self.config.all_categories();
@@ -1435,7 +1452,7 @@ impl HarmonyApp {
                 c.fill_rounded_rect(r, 8.0, t.bg_control_hover);
             }
             draw_icon(c, Rect::new(r.x + 10.0, r.cy() - 7.0, 14.0, 14.0), Icon::Folder, if active { t.accent } else { t.text_secondary });
-            self.fonts.draw_text_ellipsis(c, r.x + 31.0, r.y + 8.0, r.w - 68.0, cat, 12.5, active, if active { t.accent } else { t.text_primary });
+            self.fonts.draw_text_ellipsis_centered_y(c, r.x + 31.0, r.cy(), r.w - 68.0, cat, 12.5, active, if active { t.accent } else { t.text_primary });
             let del_r = Rect::new(r.right() - 24.0, r.cy() - 9.0, 18.0, 18.0);
             if hovered {
                 draw_icon(c, del_r.shrink(4.0), Icon::Close, t.text_secondary);
@@ -1443,7 +1460,7 @@ impl HarmonyApp {
             } else {
                 let cs = format!("{cnt}");
                 let cw = self.fonts.measure(&cs, 11.0, false);
-                self.fonts.draw_text(c, r.right() - cw - 10.0, r.y + 9.0, &cs, 11.0, false, t.text_secondary);
+                self.fonts.draw_text_centered_y(c, r.right() - cw - 10.0, r.cy(), &cs, 11.0, false, t.text_secondary);
             }
             self.hits.push(HitZone { rect: Rect::new(r.x, r.y, r.w - if hovered { 26.0 } else { 0.0 }, r.h), action: HitAction::NavCategory(cat.clone()) });
             y += 34.0;
@@ -1459,7 +1476,7 @@ impl HarmonyApp {
                 c.fill_rounded_rect(nr, 8.0, t.bg_control_hover);
             }
             draw_icon(c, Rect::new(nr.x + 10.0, nr.cy() - 6.0, 12.0, 12.0), Icon::Plus, t.text_secondary);
-            self.fonts.draw_text(c, nr.x + 29.0, nr.y + 7.0, "New Category", 12.5, false, if hov { t.text_primary } else { t.text_secondary });
+            self.fonts.draw_text_centered_y(c, nr.x + 29.0, nr.cy(), "New Category", 12.5, false, if hov { t.text_primary } else { t.text_secondary });
             self.hits.push(HitZone { rect: nr, action: HitAction::StartNewCategory });
         }
 
@@ -1489,7 +1506,7 @@ impl HarmonyApp {
             let ic = tint.unwrap_or(t.text_secondary);
             let tc = tint.unwrap_or(if hov { t.text_primary } else { t.text_secondary });
             draw_icon(c, Rect::new(r.x + 10.0, r.cy() - 7.5, 15.0, 15.0), *icon, ic);
-            self.fonts.draw_text(c, r.x + 33.0, r.y + 8.0, label, 13.0, idx == 0 || (idx == 2 && missing > 0), tc);
+            self.fonts.draw_text_centered_y(c, r.x + 33.0, r.cy(), label, 13.0, idx == 0 || (idx == 2 && missing > 0), tc);
             self.hits.push(HitZone { rect: r, action: act.clone() });
         }
     }
@@ -1514,13 +1531,13 @@ impl HarmonyApp {
             c.fill_rounded_rect(r, 9.0, t.bg_control_hover);
         }
         draw_icon(c, Rect::new(r.x + 12.0, r.cy() - 7.5, 15.0, 15.0), icon, if active { icon_color } else { t.text_secondary });
-        self.fonts.draw_text(c, r.x + 35.0, r.y + 10.0, label, 13.0, active, if active { t.text_primary } else { t.text_secondary });
+        self.fonts.draw_text_centered_y(c, r.x + 35.0, r.cy(), label, 13.0, active, if active { t.text_primary } else { t.text_secondary });
 
         let cs = format!("{count}");
-        let cw = self.fonts.measure(&cs, 11.0, false) + 12.0;
+        let cw = (self.fonts.measure(&cs, 11.0, false) + 12.0).max(20.0);
         let pill = Rect::new(r.right() - cw - 8.0, r.cy() - 9.5, cw, 19.0);
         c.fill_rounded_rect(pill, 9.5, if active { t.accent.with_alpha(55) } else { t.bg_control });
-        self.fonts.draw_text(c, pill.x + 6.0, pill.y + 3.0, &cs, 11.0, false, if active { t.text_primary } else { t.text_secondary });
+        self.fonts.draw_text_centered(c, pill, &cs, 11.0, false, if active { t.text_primary } else { t.text_secondary });
     }
 
     fn render_topbar(&mut self, c: &mut Canvas<'_>, area: Rect, t: &ThemeTokens) {
@@ -1532,8 +1549,7 @@ impl HarmonyApp {
         let qa_hov = qa_r.contains(self.mouse_x, self.mouse_y);
         c.fill_rounded_rect(qa_r, 8.0, if qa_hov { t.bg_control_hover } else { t.bg_control });
         c.stroke_rounded_rect(qa_r, 8.0, 1.0, t.border_default);
-        let qw = self.fonts.measure("Quick Add", 12.5, true);
-        self.fonts.draw_text(c, qa_r.cx() - qw * 0.5, qa_r.y + 9.0, "Quick Add", 12.5, true, t.text_primary);
+        self.fonts.draw_text_centered(c, qa_r, "Quick Add", 12.5, true, t.text_primary);
         self.hits.push(HitZone { rect: qa_r, action: HitAction::AddAudio });
         rx = qa_r.x - 10.0;
 
@@ -1559,10 +1575,8 @@ impl HarmonyApp {
         } else {
             c.fill_rounded_rect(sg_r, 6.5, t.accent);
         }
-        let ow = self.fonts.measure("Overlap", 12.0, true);
-        self.fonts.draw_text(c, ov_r.cx() - ow * 0.5, ov_r.y + 7.0, "Overlap", 12.0, true, if !excl { t.accent_fg } else { t.text_secondary });
-        let sw = self.fonts.measure("Single", 12.0, true);
-        self.fonts.draw_text(c, sg_r.cx() - sw * 0.5, sg_r.y + 7.0, "Single", 12.0, true, if excl { t.accent_fg } else { t.text_secondary });
+        self.fonts.draw_text_centered(c, ov_r, "Overlap", 12.0, true, if !excl { t.accent_fg } else { t.text_secondary });
+        self.fonts.draw_text_centered(c, sg_r, "Single", 12.0, true, if excl { t.accent_fg } else { t.text_secondary });
         self.hits.push(HitZone { rect: ov_r, action: HitAction::SetExclusive(false) });
         self.hits.push(HitZone { rect: sg_r, action: HitAction::SetExclusive(true) });
         rx = seg_r.x - 16.0;
@@ -1576,13 +1590,15 @@ impl HarmonyApp {
         draw_icon(c, Rect::new(s_r.x + 12.0, s_r.cy() - 7.0, 14.0, 14.0), Icon::Search, t.text_secondary);
         let q = self.search_query.clone();
         if q.is_empty() {
-            self.fonts.draw_text(c, s_r.x + 34.0, s_r.y + 10.0, "Search sounds or hotkeys...", 12.5, false, t.text_secondary);
-            let k_rect = Rect::new(s_r.right() - 62.0, s_r.cy() - 10.0, 52.0, 20.0);
+            self.fonts.draw_text_centered_y(c, s_r.x + 34.0, s_r.cy(), "Search sounds or hotkeys...", 12.5, false, t.text_secondary);
+            let k_lbl = "Ctrl + K";
+            let kw = self.fonts.measure(k_lbl, 10.0, false) + 14.0;
+            let k_rect = Rect::new(s_r.right() - kw - 8.0, s_r.cy() - 10.0, kw, 20.0);
             c.fill_rounded_rect(k_rect, 5.0, t.bg_control);
             c.stroke_rounded_rect(k_rect, 5.0, 1.0, t.border_default);
-            self.fonts.draw_text(c, k_rect.x + 8.0, k_rect.y + 4.0, "Ctrl + K", 10.0, false, t.text_secondary);
+            self.fonts.draw_text_centered(c, k_rect, k_lbl, 10.0, false, t.text_secondary);
         } else {
-            self.fonts.draw_text_ellipsis(c, s_r.x + 34.0, s_r.y + 10.0, s_r.w - 64.0, &q, 12.5, false, t.text_primary);
+            self.fonts.draw_text_ellipsis_centered_y(c, s_r.x + 34.0, s_r.cy(), s_r.w - 64.0, &q, 12.5, false, t.text_primary);
             let clr = Rect::new(s_r.right() - 26.0, s_r.cy() - 10.0, 20.0, 20.0);
             draw_icon(c, clr.shrink(5.0), Icon::Close, t.text_secondary);
             self.hits.push(HitZone { rect: clr, action: HitAction::ClearSearch });
@@ -1597,14 +1613,14 @@ impl HarmonyApp {
             let r = Rect::new(x, y, w, 36.0);
             c.fill_rounded_rect(r, 8.0, t.accent_soft);
             c.stroke_rounded_rect(r, 8.0, 1.0, t.accent);
-            self.fonts.draw_text(c, r.x + 12.0, r.y + 10.0, &format!("Update available: {} ({})", info.name, info.tag_name), 12.5, true, t.text_primary);
+            self.fonts.draw_text_centered_y(c, r.x + 12.0, r.cy(), &format!("Update available: {} ({})", info.name, info.tag_name), 12.5, true, t.text_primary);
             let dis = Rect::new(r.right() - 68.0, r.cy() - 12.0, 60.0, 24.0);
             c.fill_rounded_rect(dis, 6.0, t.bg_control);
-            self.fonts.draw_text(c, dis.x + 10.0, dis.y + 5.0, "Dismiss", 11.0, false, t.text_primary);
+            self.fonts.draw_text_centered(c, dis, "Dismiss", 11.0, false, t.text_primary);
             self.hits.push(HitZone { rect: dis, action: HitAction::DismissUpdate });
             let open_r = Rect::new(dis.x - 104.0, r.cy() - 12.0, 96.0, 24.0);
             c.fill_rounded_rect(open_r, 6.0, t.accent);
-            self.fonts.draw_text(c, open_r.x + 10.0, open_r.y + 5.0, "Open Release", 11.0, true, t.accent_fg);
+            self.fonts.draw_text_centered(c, open_r, "Open Release", 11.0, true, t.accent_fg);
             self.hits.push(HitZone { rect: open_r, action: HitAction::OpenUpdateUrl(info.html_url) });
             y += 38.0;
         }
@@ -1613,7 +1629,7 @@ impl HarmonyApp {
             let r = Rect::new(x, y, w, 32.0);
             c.fill_rounded_rect(r, 8.0, t.accent_soft);
             c.stroke_rounded_rect(r, 8.0, 1.0, t.accent);
-            self.fonts.draw_text(c, r.x + 12.0, r.y + 8.0, &job.label, 12.0, false, t.text_primary);
+            self.fonts.draw_text_centered_y(c, r.x + 12.0, r.cy(), &job.label, 12.0, false, t.text_primary);
             y += 34.0;
         }
         for i in 0..self.toasts.len() {
@@ -1627,7 +1643,7 @@ impl HarmonyApp {
             let r = Rect::new(x, y, w, 32.0);
             c.fill_rounded_rect(r, 8.0, bg);
             c.stroke_rounded_rect(r, 8.0, 1.0, bd);
-            self.fonts.draw_text_ellipsis(c, r.x + 12.0, r.y + 8.0, r.w - 46.0, &toast.message, 12.0, false, fg);
+            self.fonts.draw_text_ellipsis_centered_y(c, r.x + 12.0, r.cy(), r.w - 46.0, &toast.message, 12.0, false, fg);
             let cls = Rect::new(r.right() - 28.0, r.cy() - 10.0, 20.0, 20.0);
             draw_icon(c, cls.shrink(5.0), Icon::Close, fg);
             self.hits.push(HitZone { rect: cls, action: HitAction::DismissToast(i) });
@@ -1659,35 +1675,26 @@ impl HarmonyApp {
             let card = Rect::new(area.cx() - 220.0, area.cy() - 110.0, 440.0, 220.0);
             c.fill_rounded_rect(card, 16.0, t.bg_surface);
             c.stroke_rounded_rect(card, 16.0, 1.0, t.border_default);
-            let tw = self.fonts.measure("Welcome to Harmony", 20.0, true);
-            self.fonts.draw_text(c, card.cx() - tw * 0.5, card.y + 30.0, "Welcome to Harmony", 20.0, true, t.text_primary);
-            let sub = "Drop audio files here, add from disk, or import from YouTube.";
-            let sw = self.fonts.measure(sub, 12.5, false);
-            self.fonts.draw_text(c, card.cx() - sw * 0.5, card.y + 66.0, sub, 12.5, false, t.text_secondary);
+            self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 24.0, card.w, 28.0), "Welcome to Harmony", 20.0, true, t.text_primary);
+            self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 60.0, card.w, 22.0), "Drop audio files here, add from disk, or import from YouTube.", 12.5, false, t.text_secondary);
 
             let add_r = Rect::new(card.cx() - 134.0, card.y + 114.0, 128.0, 38.0);
             c.fill_rounded_rect(add_r, 9.0, t.accent);
-            let aw = self.fonts.measure("+ Add Audio", 13.0, true);
-            self.fonts.draw_text(c, add_r.cx() - aw * 0.5, add_r.y + 10.0, "+ Add Audio", 13.0, true, t.accent_fg);
+            self.fonts.draw_text_centered(c, add_r, "+ Add Audio", 13.0, true, t.accent_fg);
             self.hits.push(HitZone { rect: add_r, action: HitAction::AddAudio });
 
             let url_r = Rect::new(card.cx() + 6.0, card.y + 114.0, 128.0, 38.0);
             c.fill_rounded_rect(url_r, 9.0, t.bg_control);
             c.stroke_rounded_rect(url_r, 9.0, 1.0, t.border_default);
-            let uw = self.fonts.measure("Import URL", 13.0, false);
-            self.fonts.draw_text(c, url_r.cx() - uw * 0.5, url_r.y + 10.0, "Import URL", 13.0, false, t.text_primary);
+            self.fonts.draw_text_centered(c, url_r, "Import URL", 13.0, false, t.text_primary);
             self.hits.push(HitZone { rect: url_r, action: HitAction::OpenUrlModal });
 
-            let foot = "Non-blocking multi-key hotkeys • Zero GPU RAM";
-            let fw = self.fonts.measure(foot, 11.0, false);
-            self.fonts.draw_text(c, card.cx() - fw * 0.5, card.bottom() - 34.0, foot, 11.0, false, t.text_secondary);
+            self.fonts.draw_text_centered(c, Rect::new(card.x, card.bottom() - 40.0, card.w, 20.0), "Non-blocking multi-key hotkeys • Zero GPU RAM", 11.0, false, t.text_secondary);
             return;
         }
 
         if clips.is_empty() {
-            let msg = "No sounds match your filter.";
-            let mw = self.fonts.measure(msg, 14.0, false);
-            self.fonts.draw_text(c, area.cx() - mw * 0.5, area.cy() - 10.0, msg, 14.0, false, t.text_secondary);
+            self.fonts.draw_text_centered(c, area, "No sounds match your filter.", 14.0, false, t.text_secondary);
             return;
         }
 
@@ -1781,7 +1788,7 @@ impl HarmonyApp {
 
         let title_x = icon_r.right() + 8.0;
         let title_w = (star_r.x - title_x - 8.0).max(40.0);
-        self.fonts.draw_text_ellipsis(c, title_x, play_r.cy() - 9.0, title_w, &clip.name, 14.0, true, t.text_primary);
+        self.fonts.draw_text_ellipsis_centered_y(c, title_x, play_r.cy(), title_w, &clip.name, 14.0, true, t.text_primary);
 
         // Row 2: Waveform seek bar + timestamp
         let total_secs = (clip.duration_ms as f64 / 1000.0).max(0.01);
@@ -1830,7 +1837,7 @@ impl HarmonyApp {
             let px = wf_r.x + wf_r.w * prog;
             c.fill_rect(Rect::new(px - 0.75, wf_r.y + 1.0, 1.5, wf_r.h - 2.0), t.text_primary);
         }
-        self.fonts.draw_text(c, rect.right() - 14.0 - tw, wf_r.cy() - 6.0, &time_str, 11.0, false, if playing { t.text_primary } else { t.text_secondary });
+        self.fonts.draw_text_centered_y(c, rect.right() - 14.0 - tw, wf_r.cy(), &time_str, 11.0, false, if playing { t.text_primary } else { t.text_secondary });
 
         let click_secs = ((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs;
         self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r));
@@ -1868,8 +1875,8 @@ impl HarmonyApp {
             let kr = Rect::new(kx, bot_y + 1.0, kw, 21.0);
             c.fill_rounded_rect(kr, 5.0, if conflict { t.danger_soft } else { t.bg_control });
             c.stroke_rounded_rect(kr, 5.0, 1.0, if conflict { t.danger } else { t.border_default });
-            self.fonts.draw_text(c, kr.x + 8.0, kr.y + 4.0, &label, 10.5, false, if conflict { t.danger } else { t.text_primary });
-            let xr = Rect::new(kr.right() - 16.0, kr.y + 3.0, 14.0, 15.0);
+            self.fonts.draw_text_centered_y(c, kr.x + 8.0, kr.cy(), &label, 10.5, false, if conflict { t.danger } else { t.text_primary });
+            let xr = Rect::new(kr.right() - 16.0, kr.cy() - 7.0, 14.0, 14.0);
             draw_icon(c, xr.shrink(3.5), Icon::Close, if conflict { t.danger } else { t.text_secondary });
             self.hits.push(HitZone { rect: xr, action: HitAction::RemoveClipHotkey(clip.id, idx) });
             kx += kw + 6.0;
@@ -1880,8 +1887,7 @@ impl HarmonyApp {
             let ph = plus_r.contains(self.mouse_x, self.mouse_y);
             c.fill_rounded_rect(plus_r, 5.0, if ph { t.accent_soft } else { Color::TRANSPARENT });
             c.stroke_rounded_rect(plus_r, 5.0, 1.0, if ph { t.accent } else { t.border_default });
-            let pw = self.fonts.measure("+ Key", 10.5, false);
-            self.fonts.draw_text(c, plus_r.cx() - pw * 0.5, plus_r.y + 4.0, "+ Key", 10.5, false, if ph { t.accent } else { t.text_secondary });
+            self.fonts.draw_text_centered(c, plus_r, "+ Key", 10.5, false, if ph { t.accent } else { t.text_secondary });
             self.hits.push(HitZone { rect: plus_r, action: HitAction::AddClipHotkey(clip.id) });
         }
     }
@@ -1907,7 +1913,7 @@ impl HarmonyApp {
         c.fill_rounded_rect(pd_r, 7.0, t.bg_control);
         c.stroke_rounded_rect(pd_r, 7.0, 1.0, t.border_default);
         draw_icon(c, Rect::new(pd_r.x + 8.0, pd_r.cy() - 7.0, 14.0, 14.0), Icon::Headphones, t.text_secondary);
-        self.fonts.draw_text_ellipsis(c, pd_r.x + 26.0, pd_r.y + 8.0, (pd_r.w - 44.0).max(20.0), p_label, 11.5, false, t.text_primary);
+        self.fonts.draw_text_ellipsis_centered_y(c, pd_r.x + 26.0, pd_r.cy(), (pd_r.w - 44.0).max(20.0), p_label, 11.5, false, t.text_primary);
         draw_icon(c, Rect::new(pd_r.right() - 16.0, pd_r.cy() - 5.0, 10.0, 10.0), Icon::ChevronDown, t.text_secondary);
         self.hits.push(HitZone { rect: pd_r, action: HitAction::ToggleDropdown(DropdownKind::PrimaryDevice, pd_r) });
         x = pd_r.right() + 4.0;
@@ -1921,7 +1927,7 @@ impl HarmonyApp {
         self.draw_slider(c, ps_r, self.config.volume.0, t.accent, t);
         self.slider_zones.push((DragKind::MasterVol(true), ps_r));
         let p_pct = format!("{:.0}%", self.config.volume.0 * 100.0);
-        self.fonts.draw_text(c, ps_r.right() + 4.0, dock.cy() - 7.0, &p_pct, 10.5, false, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, ps_r.right() + 4.0, dock.cy(), &p_pct, 10.5, false, t.text_secondary);
         x = ps_r.right() + 36.0;
 
         c.fill_rect(Rect::new(x, dock.y + 10.0, 1.0, dock.h - 20.0), t.border_default);
@@ -1933,7 +1939,7 @@ impl HarmonyApp {
         c.fill_rounded_rect(sd_r, 7.0, t.bg_control);
         c.stroke_rounded_rect(sd_r, 7.0, 1.0, t.border_default);
         draw_icon(c, Rect::new(sd_r.x + 8.0, sd_r.cy() - 7.0, 14.0, 14.0), Icon::Mic, t.text_secondary);
-        self.fonts.draw_text_ellipsis(c, sd_r.x + 26.0, sd_r.y + 8.0, (sd_r.w - 44.0).max(20.0), s_label, 11.5, false, t.text_primary);
+        self.fonts.draw_text_ellipsis_centered_y(c, sd_r.x + 26.0, sd_r.cy(), (sd_r.w - 44.0).max(20.0), s_label, 11.5, false, t.text_primary);
         draw_icon(c, Rect::new(sd_r.right() - 16.0, sd_r.cy() - 5.0, 10.0, 10.0), Icon::ChevronDown, t.text_secondary);
         self.hits.push(HitZone { rect: sd_r, action: HitAction::ToggleDropdown(DropdownKind::SecondaryDevice, sd_r) });
         x = sd_r.right() + 4.0;
@@ -1947,7 +1953,7 @@ impl HarmonyApp {
         self.draw_slider(c, ss_r, self.config.volume.1, t.accent, t);
         self.slider_zones.push((DragKind::MasterVol(false), ss_r));
         let s_pct = format!("{:.0}%", self.config.volume.1 * 100.0);
-        self.fonts.draw_text(c, ss_r.right() + 4.0, dock.cy() - 7.0, &s_pct, 10.5, false, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, ss_r.right() + 4.0, dock.cy(), &s_pct, 10.5, false, t.text_secondary);
 
         // Right global transport buttons
         let stop_r = Rect::new(dock.right() - 86.0, dock.cy() - 16.0, 76.0, 32.0);
@@ -1955,7 +1961,7 @@ impl HarmonyApp {
         c.fill_rounded_rect(stop_r, 8.0, if active { t.danger_soft } else { t.bg_control });
         c.stroke_rounded_rect(stop_r, 8.0, 1.0, if active { t.danger } else { t.border_default });
         draw_icon(c, Rect::new(stop_r.x + 8.0, stop_r.cy() - 5.5, 11.0, 11.0), Icon::Stop, t.danger);
-        self.fonts.draw_text(c, stop_r.x + 23.0, stop_r.y + 8.0, "Stop All", 11.0, true, if active { t.danger } else { t.text_primary });
+        self.fonts.draw_text_centered_y(c, stop_r.x + 23.0, stop_r.cy(), "Stop All", 11.0, true, if active { t.danger } else { t.text_primary });
         self.hits.push(HitZone { rect: stop_r, action: HitAction::StopAll });
 
         let pause_r = Rect::new(stop_r.x - 88.0, dock.cy() - 16.0, 82.0, 32.0);
@@ -1963,7 +1969,7 @@ impl HarmonyApp {
         c.fill_rounded_rect(pause_r, 8.0, if paused_only { t.warning_soft } else { t.bg_control });
         c.stroke_rounded_rect(pause_r, 8.0, 1.0, if paused_only { t.warning } else { t.border_default });
         draw_icon(c, Rect::new(pause_r.x + 8.0, pause_r.cy() - 5.5, 11.0, 11.0), if paused_only { Icon::Play } else { Icon::Pause }, if paused_only { t.warning } else { t.text_primary });
-        self.fonts.draw_text(c, pause_r.x + 23.0, pause_r.y + 8.0, if paused_only { "Resume" } else { "Pause All" }, 11.0, true, t.text_primary);
+        self.fonts.draw_text_centered_y(c, pause_r.x + 23.0, pause_r.cy(), if paused_only { "Resume" } else { "Pause All" }, 11.0, true, t.text_primary);
         self.hits.push(HitZone { rect: pause_r, action: HitAction::PauseAll });
 
         let ref_r = Rect::new(pause_r.x - 28.0, dock.cy() - 11.0, 22.0, 22.0);
@@ -1984,10 +1990,10 @@ impl HarmonyApp {
         c.fill_rounded_rect(rect, 8.0, t.bg_canvas);
         c.stroke_rounded_rect(rect, 8.0, if focused { 1.5 } else { 1.0 }, if focused { t.accent } else { t.border_default });
         if val.is_empty() {
-            self.fonts.draw_text_ellipsis(c, rect.x + 10.0, rect.y + (rect.h - 14.0) * 0.5, rect.w - 20.0, hint, 12.0, false, t.text_secondary);
+            self.fonts.draw_text_ellipsis_centered_y(c, rect.x + 10.0, rect.cy(), rect.w - 20.0, hint, 12.0, false, t.text_secondary);
         } else {
             let show = if focused { format!("{val}|") } else { val.to_string() };
-            self.fonts.draw_text_ellipsis(c, rect.x + 10.0, rect.y + (rect.h - 14.0) * 0.5, rect.w - 20.0, &show, 12.0, false, t.text_primary);
+            self.fonts.draw_text_ellipsis_centered_y(c, rect.x + 10.0, rect.cy(), rect.w - 20.0, &show, 12.0, false, t.text_primary);
         }
     }
 
@@ -1997,8 +2003,8 @@ impl HarmonyApp {
         let card = Rect::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
         c.fill_rounded_rect(card, 14.0, t.bg_surface);
         c.stroke_rounded_rect(card, 14.0, 1.0, t.border_strong);
-        self.fonts.draw_text(c, card.x + 20.0, card.y + 16.0, title, 16.0, true, t.text_primary);
-        let cls = Rect::new(card.right() - 36.0, card.y + 14.0, 24.0, 24.0);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, card.y + 24.0, title, 16.0, true, t.text_primary);
+        let cls = Rect::new(card.right() - 36.0, card.y + 12.0, 24.0, 24.0);
         draw_icon(c, cls.shrink(5.0), Icon::Close, t.text_secondary);
         self.hits.push(HitZone { rect: cls, action: HitAction::CloseModal });
         c.fill_rect(Rect::new(card.x + 16.0, card.y + 48.0, card.w - 32.0, 1.0), t.border_default);
@@ -2017,8 +2023,7 @@ impl HarmonyApp {
         };
         c.fill_rounded_rect(rect, 8.0, bg);
         c.stroke_rounded_rect(rect, 8.0, 1.0, bd);
-        let lw = self.fonts.measure(label, 12.5, primary || danger);
-        self.fonts.draw_text(c, rect.cx() - lw * 0.5, rect.y + (rect.h - 14.0) * 0.5, label, 12.5, primary || danger, fg);
+        self.fonts.draw_text_centered(c, rect, label, 12.5, primary || danger, fg);
         self.hits.push(HitZone { rect, action });
     }
 
@@ -2027,27 +2032,22 @@ impl HarmonyApp {
         c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 165));
         c.fill_rounded_rect(card, 14.0, t.bg_surface);
         c.stroke_rounded_rect(card, 14.0, 1.5, t.accent);
-        let title = "Record Hotkey Combination";
-        let tw = self.fonts.measure(title, 16.0, true);
-        self.fonts.draw_text(c, card.cx() - tw * 0.5, card.y + 20.0, title, 16.0, true, t.text_primary);
+        self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 18.0, card.w, 24.0), "Record Hotkey Combination", 16.0, true, t.text_primary);
 
         let display = Rect::new(card.x + 28.0, card.y + 62.0, card.w - 56.0, 56.0);
         c.fill_rounded_rect(display, 10.0, t.bg_canvas);
         c.stroke_rounded_rect(display, 10.0, 1.5, t.accent);
         let txt = if self.capture_preview.is_empty() { "Waiting for keys..." } else { &self.capture_preview };
-        let pw = self.fonts.measure(txt, 18.0, true);
-        self.fonts.draw_text(c, display.cx() - pw * 0.5, display.y + 16.0, txt, 18.0, true, if self.capture_preview.is_empty() { t.text_secondary } else { t.accent });
+        self.fonts.draw_text_centered(c, display, txt, 18.0, true, if self.capture_preview.is_empty() { t.text_secondary } else { t.accent });
 
-        let hint = "Hold 1-4 keys, then release to save • Esc cancels";
-        let hw = self.fonts.measure(hint, 11.0, false);
-        self.fonts.draw_text(c, card.cx() - hw * 0.5, card.y + 130.0, hint, 11.0, false, t.text_secondary);
+        self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 128.0, card.w, 18.0), "Hold 1-4 keys, then release to save • Esc cancels", 11.0, false, t.text_secondary);
 
         self.draw_button(c, Rect::new(card.cx() - 48.0, card.bottom() - 44.0, 96.0, 30.0), "Cancel", false, false, HitAction::CancelCapture, t);
     }
 
     fn render_url_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
         let card = self.draw_modal_shell(c, w, h, 480.0, 220.0, "Import Audio from URL", t);
-        self.fonts.draw_text(c, card.x + 20.0, card.y + 62.0, "Paste a YouTube or media URL (single clip, --no-playlist):", 12.0, false, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, card.y + 68.0, "Paste a YouTube or media URL (single clip, --no-playlist):", 12.0, false, t.text_secondary);
         let inp = Rect::new(card.x + 20.0, card.y + 88.0, card.w - 40.0, 36.0);
         self.draw_text_input(c, inp, &self.url_input.clone(), "https://www.youtube.com/watch?v=...  (Ctrl+V to paste)", self.focused_field == TextField::UrlInput, t);
         self.hits.push(HitZone { rect: inp, action: HitAction::FocusTextField(TextField::UrlInput) });
@@ -2055,10 +2055,11 @@ impl HarmonyApp {
         let missing = self.missing_tools();
         let mut bx = card.x + 20.0;
         for (lbl, ok) in [("yt-dlp", self.tool_ytdlp.is_some()), ("ffmpeg", self.tool_ffmpeg.is_some())] {
-            let bw = self.fonts.measure(&format!("{lbl}: OK"), 11.0, true) + 26.0;
+            let pill_txt = format!("{lbl}: {}", if ok { "OK" } else { "Missing" });
+            let bw = self.fonts.measure(&pill_txt, 11.0, true) + 18.0;
             let br = Rect::new(bx, card.y + 136.0, bw, 22.0);
             c.fill_rounded_rect(br, 6.0, if ok { t.positive_soft } else { t.danger_soft });
-            self.fonts.draw_text(c, br.x + 8.0, br.y + 4.0, &format!("{lbl}: {}", if ok { "OK" } else { "Missing" }), 11.0, true, if ok { t.positive } else { t.danger });
+            self.fonts.draw_text_centered(c, br, &pill_txt, 11.0, true, if ok { t.positive } else { t.danger });
             bx += bw + 8.0;
         }
         if !missing.is_empty() && !self.installing_tools {
@@ -2071,17 +2072,17 @@ impl HarmonyApp {
 
     fn render_install_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
         let card = self.draw_modal_shell(c, w, h, 460.0, 232.0, "Install External Tools", t);
-        self.fonts.draw_text(c, card.x + 20.0, card.y + 62.0, "Installs official packages strictly from Microsoft WinGet:", 12.0, false, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, card.y + 68.0, "Installs official packages strictly from Microsoft WinGet:", 12.0, false, t.text_secondary);
 
         let f_ok = self.tool_ffmpeg.is_some();
         let y_ok = self.tool_ytdlp.is_some();
         let r1 = Rect::new(card.x + 20.0, card.y + 92.0, card.w - 40.0, 32.0);
         c.fill_rounded_rect(r1, 8.0, if f_ok { t.positive_soft } else { t.bg_control });
-        self.fonts.draw_text(c, r1.x + 12.0, r1.y + 8.0, "ffmpeg (Gyan.FFmpeg) — auto-converts m4a/webm/mp4", 11.5, true, if f_ok { t.positive } else { t.text_primary });
+        self.fonts.draw_text_centered_y(c, r1.x + 12.0, r1.cy(), "ffmpeg (Gyan.FFmpeg) — auto-converts m4a/webm/mp4", 11.5, true, if f_ok { t.positive } else { t.text_primary });
 
         let r2 = Rect::new(card.x + 20.0, card.y + 132.0, card.w - 40.0, 32.0);
         c.fill_rounded_rect(r2, 8.0, if y_ok { t.positive_soft } else { t.bg_control });
-        self.fonts.draw_text(c, r2.x + 12.0, r2.y + 8.0, "yt-dlp (yt-dlp.yt-dlp) — YouTube & media URL import", 11.5, true, if y_ok { t.positive } else { t.text_primary });
+        self.fonts.draw_text_centered_y(c, r2.x + 12.0, r2.cy(), "yt-dlp (yt-dlp.yt-dlp) — YouTube & media URL import", 11.5, true, if y_ok { t.positive } else { t.text_primary });
 
         let missing = self.missing_tools();
         if !missing.is_empty() {
@@ -2100,13 +2101,13 @@ impl HarmonyApp {
         let card = self.draw_modal_shell(c, w, h, 470.0, 420.0, "Edit Sound", t);
         let mut y = card.y + 62.0;
 
-        self.fonts.draw_text(c, card.x + 20.0, y, "Display Name", 11.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "Display Name", 11.5, true, t.text_secondary);
         let name_r = Rect::new(card.x + 20.0, y + 18.0, card.w - 40.0, 32.0);
         self.draw_text_input(c, name_r, &clip.name, "Sound name", self.focused_field == TextField::EditClipName(id), t);
         self.hits.push(HitZone { rect: name_r, action: HitAction::FocusTextField(TextField::EditClipName(id)) });
         y += 62.0;
 
-        self.fonts.draw_text(c, card.x + 20.0, y, &format!("Volume: {:.0}%", clip.volume * 100.0), 11.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, &format!("Volume: {:.0}%", clip.volume * 100.0), 11.5, true, t.text_secondary);
         let vs_r = Rect::new(card.x + 20.0, y + 20.0, card.w - 110.0, 20.0);
         self.draw_slider(c, vs_r, clip.volume * 0.5, t.accent, t);
         self.slider_zones.push((DragKind::ClipVol(id), vs_r));
@@ -2115,7 +2116,7 @@ impl HarmonyApp {
 
         let total_s = (clip.duration_ms as f64 / 1000.0).max(0.1);
         let (ts_ms, te_ms) = clip.effective_trim_ms();
-        self.fonts.draw_text(c, card.x + 20.0, y, &format!("Trim: {:.2}s - {:.2}s", ts_ms as f64 / 1000.0, te_ms as f64 / 1000.0), 11.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, &format!("Trim: {:.2}s - {:.2}s", ts_ms as f64 / 1000.0, te_ms as f64 / 1000.0), 11.5, true, t.text_secondary);
         let ts_r = Rect::new(card.x + 20.0, y + 20.0, (card.w - 120.0) * 0.5 - 6.0, 20.0);
         let te_r = Rect::new(ts_r.right() + 12.0, y + 20.0, ts_r.w, 20.0);
         self.draw_slider(c, ts_r, (ts_ms as f64 / 1000.0 / total_s) as f32, t.warning, t);
@@ -2126,18 +2127,18 @@ impl HarmonyApp {
         y += 54.0;
 
         // Category dropdown
-        self.fonts.draw_text(c, card.x + 20.0, y + 7.0, "Category", 11.5, true, t.text_secondary);
         let cat_r = Rect::new(card.x + 100.0, y, 180.0, 30.0);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, cat_r.cy(), "Category", 11.5, true, t.text_secondary);
         c.fill_rounded_rect(cat_r, 7.0, t.bg_control);
         c.stroke_rounded_rect(cat_r, 7.0, 1.0, t.border_default);
         let cat_lbl = if clip.category.is_empty() { "Uncategorized" } else { &clip.category };
-        self.fonts.draw_text_ellipsis(c, cat_r.x + 10.0, cat_r.y + 7.0, cat_r.w - 30.0, cat_lbl, 12.0, false, t.text_primary);
+        self.fonts.draw_text_ellipsis_centered_y(c, cat_r.x + 10.0, cat_r.cy(), cat_r.w - 30.0, cat_lbl, 12.0, false, t.text_primary);
         draw_icon(c, Rect::new(cat_r.right() - 18.0, cat_r.cy() - 5.0, 10.0, 10.0), Icon::ChevronDown, t.text_secondary);
         self.hits.push(HitZone { rect: cat_r, action: HitAction::ToggleDropdown(DropdownKind::ClipCategory(id), cat_r) });
         y += 42.0;
 
         // Color swatches
-        self.fonts.draw_text(c, card.x + 20.0, y + 4.0, "Color", 11.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 11.0, "Color", 11.5, true, t.text_secondary);
         let mut sx = card.x + 100.0;
         for (_, rgb) in CLIP_COLOR_PALETTE {
             let sr = Rect::new(sx, y, 22.0, 22.0);
@@ -2152,7 +2153,7 @@ impl HarmonyApp {
         y += 38.0;
 
         // Vector icons
-        self.fonts.draw_text(c, card.x + 20.0, y + 6.0, "Icon", 11.5, true, t.text_secondary);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 14.0, "Icon", 11.5, true, t.text_secondary);
         let mut ix = card.x + 100.0;
         for (icon_id, _) in CLIP_ICON_LIST {
             let ir = Rect::new(ix, y, 28.0, 28.0);
@@ -2171,10 +2172,10 @@ impl HarmonyApp {
     }
 
     fn render_settings_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
-        let card = self.draw_modal_shell(c, w, h, 560.0, 512.0, "Settings", t);
+        let card = self.draw_modal_shell(c, w, h, 560.0, 524.0, "Settings", t);
         let mut y = card.y + 62.0;
 
-        self.fonts.draw_text(c, card.x + 20.0, y, "STARTUP & SYSTEM TRAY", 10.5, true, t.accent);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "STARTUP & SYSTEM TRAY", 10.5, true, t.accent);
         y += 22.0;
         for (checked, lbl, act) in [
             (self.config.settings.start_with_windows, "Start Harmony automatically with Windows", HitAction::ToggleStartWithWindows),
@@ -2182,37 +2183,37 @@ impl HarmonyApp {
             (self.config.settings.close_to_tray, "Close button hides Harmony to tray", HitAction::ToggleCloseToTray),
         ] {
             let r = Rect::new(card.x + 20.0, y, card.w - 40.0, 24.0);
-            let box_r = Rect::new(r.x, r.y + 3.0, 17.0, 17.0);
+            let box_r = Rect::new(r.x, r.cy() - 8.5, 17.0, 17.0);
             c.fill_rounded_rect(box_r, 4.0, if checked { t.accent } else { t.bg_control });
             c.stroke_rounded_rect(box_r, 4.0, 1.0, if checked { t.accent } else { t.border_strong });
             if checked {
                 draw_icon(c, box_r.shrink(3.5), Icon::Check, t.accent_fg);
             }
-            self.fonts.draw_text(c, box_r.right() + 10.0, r.y + 4.0, lbl, 12.5, false, t.text_primary);
+            self.fonts.draw_text_centered_y(c, box_r.right() + 10.0, r.cy(), lbl, 12.5, false, t.text_primary);
             self.hits.push(HitZone { rect: r, action: act });
             y += 28.0;
         }
 
         y += 10.0;
-        self.fonts.draw_text(c, card.x + 20.0, y, "GLOBAL HOTKEYS (NON-BLOCKING)", 10.5, true, t.accent);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "GLOBAL HOTKEYS (NON-BLOCKING)", 10.5, true, t.accent);
         y += 22.0;
         for (is_pause, lbl, keys) in [
             (true, "Pause / Resume", self.config.hotkeys.pause_resume_keys.clone()),
             (false, "Stop All", self.config.hotkeys.stop_all_keys.clone()),
         ] {
-            self.fonts.draw_text(c, card.x + 20.0, y + 4.0, lbl, 12.5, false, t.text_primary);
+            self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 11.0, lbl, 12.5, false, t.text_primary);
             let mut kx = card.x + 150.0;
             for (idx, hk) in keys.iter().enumerate() {
                 let txt = hk.replace('+', " + ");
-                let kw = self.fonts.measure(&txt, 10.5, false) + 24.0;
+                let kw = self.fonts.measure(&txt, 10.5, false) + 28.0;
                 if kx + kw > card.right() - 74.0 {
                     break;
                 }
                 let kr = Rect::new(kx, y, kw, 22.0);
                 c.fill_rounded_rect(kr, 5.0, t.bg_control);
                 c.stroke_rounded_rect(kr, 5.0, 1.0, t.border_default);
-                self.fonts.draw_text(c, kr.x + 7.0, kr.y + 4.0, &txt, 10.5, false, t.text_primary);
-                let xr = Rect::new(kr.right() - 15.0, kr.y + 3.0, 14.0, 15.0);
+                self.fonts.draw_text_centered_y(c, kr.x + 8.0, kr.cy(), &txt, 10.5, false, t.text_primary);
+                let xr = Rect::new(kr.right() - 16.0, kr.cy() - 7.0, 14.0, 14.0);
                 draw_icon(c, xr.shrink(3.5), Icon::Close, t.text_secondary);
                 self.hits.push(HitZone { rect: xr, action: HitAction::RemoveGlobalHotkey(is_pause, idx) });
                 kx += kw + 6.0;
@@ -2222,14 +2223,14 @@ impl HarmonyApp {
         }
 
         y += 10.0;
-        self.fonts.draw_text(c, card.x + 20.0, y, "SOUNDBOARD PROFILES", 10.5, true, t.accent);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "SOUNDBOARD PROFILES", 10.5, true, t.accent);
         y += 22.0;
         self.draw_button(c, Rect::new(card.x + 20.0, y, 120.0, 30.0), "Export Profile", false, false, HitAction::ExportProfile, t);
         self.draw_button(c, Rect::new(card.x + 148.0, y, 124.0, 30.0), "Import (Merge)", false, false, HitAction::ImportProfile(false), t);
         self.draw_button(c, Rect::new(card.x + 280.0, y, 134.0, 30.0), "Import (Replace)", false, false, HitAction::ImportProfile(true), t);
         y += 44.0;
 
-        self.fonts.draw_text(c, card.x + 20.0, y, "EXTERNAL TOOLS", 10.5, true, t.accent);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "EXTERNAL TOOLS", 10.5, true, t.accent);
         let missing = self.missing_tools();
         if missing.len() == 2 && !self.installing_tools {
             self.draw_button(c, Rect::new(card.right() - 140.0, y - 5.0, 120.0, 24.0), "Install Both", true, false, HitAction::InstallTools(missing), t);
@@ -2244,7 +2245,7 @@ impl HarmonyApp {
         ] {
             let br = Rect::new(card.x + 20.0, y + 3.0, 88.0, 24.0);
             c.fill_rounded_rect(br, 6.0, if found { t.positive_soft } else { t.danger_soft });
-            self.fonts.draw_text(c, br.x + 8.0, br.y + 5.0, &format!("{lbl}: {}", if found { "OK" } else { "No" }), 11.0, true, if found { t.positive } else { t.danger });
+            self.fonts.draw_text_centered(c, br, &format!("{lbl}: {}", if found { "OK" } else { "No" }), 11.0, true, if found { t.positive } else { t.danger });
             let inp = Rect::new(br.right() + 8.0, y, 250.0, 30.0);
             self.draw_text_input(c, inp, &val, "Auto-detect from PATH", self.focused_field == field, t);
             self.hits.push(HitZone { rect: inp, action: HitAction::FocusTextField(field) });
@@ -2256,18 +2257,20 @@ impl HarmonyApp {
         }
 
         y += 8.0;
-        self.fonts.draw_text(c, card.x + 20.0, y, &format!("UPDATES (v{CURRENT_VERSION})"), 10.5, true, t.accent);
+        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, &format!("UPDATES (v{CURRENT_VERSION})"), 10.5, true, t.accent);
         self.draw_button(c, Rect::new(card.right() - 120.0, y - 4.0, 100.0, 26.0), if self.checking_update { "Checking..." } else { "Check Now" }, false, false, HitAction::CheckUpdatesNow, t);
         y += 26.0;
         let chk = self.config.settings.check_updates_on_startup;
         let cr = Rect::new(card.x + 20.0, y, 320.0, 22.0);
-        let box_r = Rect::new(cr.x, cr.y + 2.0, 17.0, 17.0);
+        let box_r = Rect::new(cr.x, cr.cy() - 8.5, 17.0, 17.0);
         c.fill_rounded_rect(box_r, 4.0, if chk { t.accent } else { t.bg_control });
         if chk {
             draw_icon(c, box_r.shrink(3.5), Icon::Check, t.accent_fg);
         }
-        self.fonts.draw_text(c, box_r.right() + 10.0, cr.y + 3.0, "Check GitHub Releases on startup", 12.0, false, t.text_primary);
+        self.fonts.draw_text_centered_y(c, box_r.right() + 10.0, cr.cy(), "Check GitHub Releases on startup", 12.0, false, t.text_primary);
         self.hits.push(HitZone { rect: cr, action: HitAction::ToggleCheckUpdates });
+
+        self.draw_button(c, Rect::new(card.right() - 134.0, card.bottom() - 44.0, 114.0, 30.0), "Quit Harmony", false, true, HitAction::QuitApp, t);
     }
 
     fn render_dropdown(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
@@ -2326,7 +2329,7 @@ impl HarmonyApp {
             } else if r.contains(self.mouse_x, self.mouse_y) {
                 c.fill_rounded_rect(r, 6.0, t.bg_control_hover);
             }
-            self.fonts.draw_text_ellipsis(c, r.x + 10.0, r.y + 6.0, r.w - 20.0, &label, 12.0, sel, if sel { t.accent } else { t.text_primary });
+            self.fonts.draw_text_ellipsis_centered_y(c, r.x + 10.0, r.cy(), r.w - 20.0, &label, 12.0, sel, if sel { t.accent } else { t.text_primary });
             self.hits.push(HitZone { rect: r, action });
         }
         c.clip = prev;
@@ -2336,9 +2339,7 @@ impl HarmonyApp {
         c.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg_canvas.with_alpha(215));
         let inner = Rect::new(28.0, 28.0, w - 56.0, h - 56.0);
         c.stroke_rounded_rect(inner, 16.0, 2.5, t.accent);
-        let msg = "Drop audio or video files to add to Harmony";
-        let mw = self.fonts.measure(msg, 20.0, true);
-        self.fonts.draw_text(c, inner.cx() - mw * 0.5, inner.cy() - 12.0, msg, 20.0, true, t.text_primary);
+        self.fonts.draw_text_centered(c, inner, "Drop audio or video files to add to Harmony", 20.0, true, t.text_primary);
     }
 
     fn try_start_slider_drag(&mut self, px: f32, py: f32) -> bool {
@@ -2364,6 +2365,10 @@ impl ApplicationHandler<AppUserEvent> for HarmonyApp {
                 self.process_events();
                 self.request_redraw();
             }
+            AppUserEvent::ShowWindow => {
+                self.start_hidden = false;
+                self.create_window(event_loop);
+            }
             AppUserEvent::TrayToggleWindow => {
                 if self.window.is_some() {
                     self.hide_to_tray();
@@ -2381,9 +2386,7 @@ impl ApplicationHandler<AppUserEvent> for HarmonyApp {
                 self.request_redraw();
             }
             AppUserEvent::TrayQuit => {
-                self.hotkeys.shutdown();
-                self.engine.shutdown();
-                event_loop.exit();
+                self.quit_app(event_loop);
             }
         }
     }
@@ -2394,9 +2397,7 @@ impl ApplicationHandler<AppUserEvent> for HarmonyApp {
                 if self.config.settings.close_to_tray {
                     self.hide_to_tray();
                 } else {
-                    self.hotkeys.shutdown();
-                    self.engine.shutdown();
-                    event_loop.exit();
+                    self.quit_app(event_loop);
                 }
             }
             WindowEvent::Resized(_) => self.request_redraw(),
@@ -2564,6 +2565,10 @@ impl ApplicationHandler<AppUserEvent> for HarmonyApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.quit_requested {
+            self.quit_app(event_loop);
+            return;
+        }
         if self.process_events() {
             self.request_redraw();
         }

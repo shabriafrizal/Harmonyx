@@ -1,6 +1,6 @@
 [package]
 name = "harmony-rs"
-version = "2.0.0"
+version = "2.0.1"
 authors = ["Axel Kappel <axel.e.kappel@gmail.com>"]
 edition = "2021"
 license = "Apache-2.0"
@@ -33,6 +33,7 @@ global-hotkey = "0.6"
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

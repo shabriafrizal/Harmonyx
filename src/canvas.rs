@@ -357,6 +357,11 @@ impl FontEngine {
         &self.cache[&key]
     }
 
+    pub fn cap_height(&mut self, size: f32, bold: bool) -> f32 {
+        let h = self.glyph('H', size, bold).metrics.height as f32;
+        if h > 1.0 { h } else { size * 0.72 }
+    }
+
     pub fn measure(&mut self, text: &str, size: f32, bold: bool) -> f32 {
         let mut w = 0.0_f32;
         for ch in text.chars() {
@@ -365,18 +370,39 @@ impl FontEngine {
         w
     }
 
+    /// Returns `(first_xmin, ink_width)` so horizontal centering aligns visual ink, not advance boxes.
+    pub fn measure_visual(&mut self, text: &str, size: f32, bold: bool) -> (f32, f32) {
+        let mut pen_x = 0.0_f32;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for ch in text.chars() {
+            let m = self.glyph(ch, size, bold).metrics;
+            if m.width > 0 {
+                let x0 = pen_x + m.xmin as f32;
+                let x1 = x0 + m.width as f32;
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+            }
+            pen_x += m.advance_width;
+        }
+        if min_x.is_finite() && max_x >= min_x {
+            (min_x, max_x - min_x)
+        } else {
+            (0.0, pen_x)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text(
+    fn draw_text_at_baseline(
         &mut self,
         canvas: &mut Canvas<'_>,
         x: f32,
-        y: f32,
+        baseline: f32,
         text: &str,
         size: f32,
         bold: bool,
         color: Color,
     ) -> f32 {
-        let baseline = y + size * 0.8;
         let mut pen_x = x;
         for ch in text.chars() {
             let g = self.glyph(ch, size, bold);
@@ -405,11 +431,44 @@ impl FontEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_ellipsis(
+    pub fn draw_text_centered_y(
         &mut self,
         canvas: &mut Canvas<'_>,
         x: f32,
-        y: f32,
+        cy: f32,
+        text: &str,
+        size: f32,
+        bold: bool,
+        color: Color,
+    ) -> f32 {
+        let cap_h = self.cap_height(size, bold);
+        let baseline = (cy + cap_h * 0.5).round();
+        self.draw_text_at_baseline(canvas, x, baseline, text, size, bold, color)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_centered(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        rect: Rect,
+        text: &str,
+        size: f32,
+        bold: bool,
+        color: Color,
+    ) {
+        let (first_xmin, ink_w) = self.measure_visual(text, size, bold);
+        let cap_h = self.cap_height(size, bold);
+        let x = (rect.cx() - ink_w * 0.5 - first_xmin).round();
+        let baseline = (rect.cy() + cap_h * 0.5).round();
+        self.draw_text_at_baseline(canvas, x, baseline, text, size, bold, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_ellipsis_centered_y(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        x: f32,
+        cy: f32,
         max_w: f32,
         text: &str,
         size: f32,
@@ -417,7 +476,7 @@ impl FontEngine {
         color: Color,
     ) {
         if self.measure(text, size, bold) <= max_w {
-            self.draw_text(canvas, x, y, text, size, bold, color);
+            self.draw_text_centered_y(canvas, x, cy, text, size, bold, color);
             return;
         }
         let ell = "...";
@@ -431,7 +490,7 @@ impl FontEngine {
             used += cw;
         }
         out.push_str(ell);
-        self.draw_text(canvas, x, y, &out, size, bold, color);
+        self.draw_text_centered_y(canvas, x, cy, &out, size, bold, color);
     }
 }
 
@@ -711,5 +770,35 @@ mod tests {
         canvas.clear(Color::rgb(13, 15, 20));
         canvas.fill_rounded_rect(Rect::new(-20.0, -20.0, 120.0, 120.0), 12.0, Color::rgb(79, 124, 255));
         assert_eq!(buf[0], Color::rgb(79, 124, 255).to_xrgb());
+    }
+
+    #[test]
+    fn test_font_engine_centered_text_ink_bounds_are_centered() {
+        let mut fonts = FontEngine::new();
+        let (w, h) = (120usize, 40usize);
+        let measure_ink = |fonts: &mut FontEngine, text: &str| {
+            let mut buf = vec![0u32; w * h];
+            let mut canvas = Canvas::new(&mut buf, w, h);
+            fonts.draw_text_centered(&mut canvas, Rect::new(0.0, 0.0, w as f32, h as f32), text, 12.0, true, Color::WHITE);
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0, h, 0);
+            for y in 0..h {
+                for x in 0..w {
+                    if buf[y * w + x] != 0 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(max_x > min_x && max_y > min_y, "no pixels rendered for {text}");
+            ((min_x + max_x) as f32 * 0.5, (min_y + max_y) as f32 * 0.5)
+        };
+        // Check cap-height vertical centering on uppercase text (descenders like 'p' intentionally hang below baseline).
+        let (cx_cap, cy_cap) = measure_ink(&mut fonts, "OVERLAP");
+        assert!((cx_cap - 60.0).abs() <= 1.5, "OVERLAP horizontal center off: {cx_cap}");
+        assert!((cy_cap - 20.0).abs() <= 1.5, "OVERLAP vertical center off: {cy_cap}");
+        let (cx_mix, _) = measure_ink(&mut fonts, "Overlap");
+        assert!((cx_mix - 60.0).abs() <= 1.5, "Overlap horizontal center off: {cx_mix}");
     }
 }
