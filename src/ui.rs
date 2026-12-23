@@ -2,7 +2,7 @@ use crate::audio::{format_duration, list_output_devices, probe_audio_info, Audio
 use crate::config::{cache_dir, cleanup_cached_file, downloads_dir, ClipEntry, Config};
 use crate::hotkeys::{find_conflicts, format_egui_hotkey, normalize_hotkey_spec, HotkeyRegistry};
 use crate::media::{
-    convert_to_flac, download_from_url, find_binary, install_external_tool, is_native_format,
+    convert_to_flac, download_from_url, find_binary, install_external_tools, is_native_format,
     ExternalTool,
 };
 use crate::startup;
@@ -133,6 +133,8 @@ pub struct HarmonyApp {
     show_url_modal: bool,
     url_input: String,
     show_settings_modal: bool,
+    show_install_modal: bool,
+    installing_tools: bool,
     customize_clip_id: Option<u64>,
     ffmpeg_input: String,
     ytdlp_input: String,
@@ -182,6 +184,8 @@ impl HarmonyApp {
             show_url_modal: false,
             url_input: String::new(),
             show_settings_modal: false,
+            show_install_modal: false,
+            installing_tools: false,
             customize_clip_id: None,
             ffmpeg_input,
             ytdlp_input,
@@ -280,12 +284,28 @@ impl HarmonyApp {
         });
     }
 
-    fn start_tool_install(&mut self, tool: ExternalTool, ctx: &egui::Context) {
-        let job_id = self.start_job(format!("Installing {}...", tool.display_name()));
+    fn missing_tools(&self) -> Vec<ExternalTool> {
+        let mut missing = Vec::new();
+        if self.tool_status.ffmpeg.is_none() {
+            missing.push(ExternalTool::Ffmpeg);
+        }
+        if self.tool_status.ytdlp.is_none() {
+            missing.push(ExternalTool::Ytdlp);
+        }
+        missing
+    }
+
+    fn start_tools_install(&mut self, tools: Vec<ExternalTool>, ctx: &egui::Context) {
+        if tools.is_empty() || self.installing_tools {
+            return;
+        }
+        self.installing_tools = true;
+        let names: Vec<&str> = tools.iter().map(|t| t.display_name()).collect();
+        let job_id = self.start_job(format!("Installing {} via winget...", names.join(" & ")));
         let tx = self.bg_tx.clone();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            match install_external_tool(tool) {
+            match install_external_tools(&tools) {
                 Ok(msg) => {
                     let _ = tx.send(BackgroundEvent::ToolInstalled {
                         message: msg,
@@ -573,6 +593,7 @@ impl HarmonyApp {
                     }
                 }
                 BackgroundEvent::ToolInstalled { message, is_error } => {
+                    self.installing_tools = false;
                     self.recheck_tools();
                     self.push_toast(message, is_error);
                 }
@@ -738,7 +759,7 @@ impl HarmonyApp {
 
                     ui.add_space(10.0);
 
-                    let search_w = (ui.available_width() - 310.0).clamp(120.0, 320.0);
+                    let search_w = (ui.available_width() - 420.0).clamp(100.0, 300.0);
                     ui.allocate_ui_with_layout(
                         Vec2::new(search_w, 28.0),
                         Layout::left_to_right(Align::Center),
@@ -779,6 +800,30 @@ impl HarmonyApp {
                         if ui.add(settings_btn).clicked() {
                             self.recheck_tools();
                             self.show_settings_modal = true;
+                        }
+
+                        let missing = self.missing_tools();
+                        if !missing.is_empty() && !self.installing_tools {
+                            let tip_names: Vec<&str> =
+                                missing.iter().map(|t| t.display_name()).collect();
+                            let install_btn = egui::Button::new(
+                                RichText::new("Install Tools").size(12.5).strong().color(ACCENT),
+                            )
+                            .fill(ACCENT_SOFT)
+                            .stroke(Stroke::new(1.0_f32, ACCENT))
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(100.0, 30.0));
+                            if ui
+                                .add(install_btn)
+                                .on_hover_text(format!(
+                                    "Install missing {} via official Microsoft WinGet",
+                                    tip_names.join(" & ")
+                                ))
+                                .clicked()
+                            {
+                                self.recheck_tools();
+                                self.show_install_modal = true;
+                            }
                         }
 
                         let url_btn = egui::Button::new(
@@ -2191,13 +2236,86 @@ impl HarmonyApp {
         );
     }
 
+    fn draw_install_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_install_modal {
+            return;
+        }
+        let mut open = self.show_install_modal;
+        let missing = self.missing_tools();
+        let mut confirm_install: Option<Vec<ExternalTool>> = None;
+
+        egui::Window::new("Install External Tools")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(450.0, 210.0))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(
+                    RichText::new(
+                        "Harmony uses official Microsoft WinGet packages (strictly --source winget) to add extra media formats and URL downloading:",
+                    )
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    tool_badge(ui, "ffmpeg (Gyan.FFmpeg)", self.tool_status.ffmpeg.is_some());
+                });
+                ui.horizontal(|ui| {
+                    tool_badge(ui, "yt-dlp (yt-dlp.yt-dlp)", self.tool_status.ytdlp.is_some());
+                });
+                ui.label(
+                    RichText::new("No browser downloads, no bundled executables, and nothing runs until you click Install.")
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !missing.is_empty() {
+                        let label = if missing.len() == 2 {
+                            "Install ffmpeg & yt-dlp".to_string()
+                        } else {
+                            format!("Install {}", missing[0].display_name())
+                        };
+                        if ui
+                            .add_enabled(
+                                !self.installing_tools,
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .strong()
+                                        .color(Color32::from_rgb(0x06, 0x10, 0x18)),
+                                )
+                                .fill(ACCENT)
+                                .corner_radius(CornerRadius::same(6)),
+                            )
+                            .clicked()
+                        {
+                            confirm_install = Some(missing.clone());
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_install_modal = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.show_install_modal = false;
+        }
+        if let Some(tools) = confirm_install {
+            self.show_install_modal = false;
+            self.start_tools_install(tools, ctx);
+        }
+    }
+
     fn draw_url_modal(&mut self, ctx: &egui::Context) {
         if !self.show_url_modal {
             return;
         }
         let mut open = self.show_url_modal;
         let mut submit = false;
-        let mut install_req: Option<ExternalTool> = None;
+        let mut install_req: Option<Vec<ExternalTool>> = None;
+        let missing = self.missing_tools();
 
         egui::Window::new("Import Audio from URL")
             .open(&mut open)
@@ -2223,12 +2341,22 @@ impl HarmonyApp {
 
                 ui.horizontal(|ui| {
                     tool_badge(ui, "yt-dlp", self.tool_status.ytdlp.is_some());
-                    if self.tool_status.ytdlp.is_none() && ui.small_button("Install").clicked() {
-                        install_req = Some(ExternalTool::Ytdlp);
-                    }
                     tool_badge(ui, "ffmpeg", self.tool_status.ffmpeg.is_some());
-                    if self.tool_status.ffmpeg.is_none() && ui.small_button("Install").clicked() {
-                        install_req = Some(ExternalTool::Ffmpeg);
+                    if !missing.is_empty() && !self.installing_tools {
+                        let lbl = if missing.len() == 2 {
+                            "Install Both"
+                        } else {
+                            "Install Missing"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(lbl).color(ACCENT))
+                                    .fill(ACCENT_SOFT),
+                            )
+                            .clicked()
+                        {
+                            install_req = Some(missing.clone());
+                        }
                     }
                 });
 
@@ -2256,8 +2384,8 @@ impl HarmonyApp {
         if !open {
             self.show_url_modal = false;
         }
-        if let Some(tool) = install_req {
-            self.start_tool_install(tool, ctx);
+        if let Some(tools) = install_req {
+            self.start_tools_install(tools, ctx);
         }
         if submit {
             let url = self.url_input.clone();
@@ -2273,7 +2401,8 @@ impl HarmonyApp {
         let mut startup_dirty = false;
         let mut settings_dirty = false;
         let mut recheck = false;
-        let mut install_req: Option<ExternalTool> = None;
+        let mut install_req: Option<Vec<ExternalTool>> = None;
+        let missing_tools = self.missing_tools();
         let mut do_export = false;
         let mut do_import_mode: Option<bool> = None;
         let mut do_update_check = false;
@@ -2357,6 +2486,22 @@ impl HarmonyApp {
                         if ui.small_button("Re-check").clicked() {
                             recheck = true;
                         }
+                        if missing_tools.len() == 2
+                            && !self.installing_tools
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Install Both (ffmpeg & yt-dlp)")
+                                            .size(11.5)
+                                            .color(ACCENT),
+                                    )
+                                    .fill(ACCENT_SOFT),
+                                )
+                                .on_hover_text("Install Gyan.FFmpeg and yt-dlp.yt-dlp via winget")
+                                .clicked()
+                        {
+                            install_req = Some(vec![ExternalTool::Ffmpeg, ExternalTool::Ytdlp]);
+                        }
                     });
                 });
 
@@ -2375,15 +2520,16 @@ impl HarmonyApp {
                         }
                     }
                     if self.tool_status.ffmpeg.is_none()
+                        && !self.installing_tools
                         && ui
                             .add(
                                 egui::Button::new(RichText::new("Install").color(ACCENT))
                                     .fill(ACCENT_SOFT),
                             )
-                            .on_hover_text("Install Gyan.FFmpeg via winget")
+                            .on_hover_text("Install Gyan.FFmpeg via official winget")
                             .clicked()
                     {
-                        install_req = Some(ExternalTool::Ffmpeg);
+                        install_req = Some(vec![ExternalTool::Ffmpeg]);
                     }
                 });
 
@@ -2402,15 +2548,16 @@ impl HarmonyApp {
                         }
                     }
                     if self.tool_status.ytdlp.is_none()
+                        && !self.installing_tools
                         && ui
                             .add(
                                 egui::Button::new(RichText::new("Install").color(ACCENT))
                                     .fill(ACCENT_SOFT),
                             )
-                            .on_hover_text("Install yt-dlp.yt-dlp via winget")
+                            .on_hover_text("Install yt-dlp.yt-dlp via official winget")
                             .clicked()
                     {
-                        install_req = Some(ExternalTool::Ytdlp);
+                        install_req = Some(vec![ExternalTool::Ytdlp]);
                     }
                 });
 
@@ -2465,8 +2612,8 @@ impl HarmonyApp {
         if recheck {
             self.recheck_tools();
         }
-        if let Some(tool) = install_req {
-            self.start_tool_install(tool, ctx);
+        if let Some(tools) = install_req {
+            self.start_tools_install(tools, ctx);
         }
         if do_export {
             self.export_profile_dialog();
@@ -2572,6 +2719,7 @@ impl eframe::App for HarmonyApp {
         self.draw_clip_grid(ctx, &snapshot);
         self.draw_drag_overlay(ctx);
         self.draw_customize_modal(ctx);
+        self.draw_install_modal(ctx);
         self.draw_url_modal(ctx);
         self.draw_settings_modal(ctx);
 

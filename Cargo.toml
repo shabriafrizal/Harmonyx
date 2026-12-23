@@ -1,6 +1,6 @@
 [package]
 name = "harmony-rs"
-version = "1.1.0"
+version = "1.1.1"
 authors = ["Axel Kappel <axel.e.kappel@gmail.com>"]
 edition = "2021"
 license = "Apache-2.0"
@@ -30,19 +30,21 @@ winreg = "0.52"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
-    "Win32_System_ProcessStatus",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "thin"
-strip = true
 
 [package.metadata.winres]
+CompanyName = "Harmony Contributors"
+InternalName = "harmony"
 OriginalFilename = "Harmony.exe"
-FileDescription = "Harmony Soundboard"
-LegalCopyright = "Copyright © 2021-2026 Harmony contributors"
+FileDescription = "Harmony Software Soundboard"
+LegalCopyright = "Copyright © 2021-2026 Harmony Contributors"
 ProductName = "Harmony"

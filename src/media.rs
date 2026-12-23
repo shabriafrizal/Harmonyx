@@ -36,6 +36,8 @@ pub fn install_tool_command(tool: ExternalTool) -> (&'static str, Vec<&'static s
                 "install",
                 "--id",
                 "Gyan.FFmpeg",
+                "--source",
+                "winget",
                 "-e",
                 "--accept-package-agreements",
                 "--accept-source-agreements",
@@ -47,11 +49,34 @@ pub fn install_tool_command(tool: ExternalTool) -> (&'static str, Vec<&'static s
                 "install",
                 "--id",
                 "yt-dlp.yt-dlp",
+                "--source",
+                "winget",
                 "-e",
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ],
         ),
+    }
+}
+
+pub fn install_external_tools(tools: &[ExternalTool]) -> Result<String, String> {
+    if tools.is_empty() {
+        return Ok("All requested tools are already installed.".into());
+    }
+    let mut ok_msgs = Vec::new();
+    let mut err_msgs = Vec::new();
+    for &tool in tools {
+        match install_external_tool(tool) {
+            Ok(msg) => ok_msgs.push(msg),
+            Err(err) => err_msgs.push(err),
+        }
+    }
+    if err_msgs.is_empty() {
+        Ok(ok_msgs.join(" "))
+    } else if ok_msgs.is_empty() {
+        Err(err_msgs.join(" | "))
+    } else {
+        Err(format!("{} | {}", ok_msgs.join(" "), err_msgs.join(" | ")))
     }
 }
 
@@ -421,9 +446,13 @@ mod tests {
         let (cmd, args) = install_tool_command(ExternalTool::Ffmpeg);
         assert_eq!(cmd, "winget");
         assert!(args.contains(&"Gyan.FFmpeg"));
+        assert!(args.contains(&"--source"));
+        assert!(args.contains(&"winget"));
         let (cmd2, args2) = install_tool_command(ExternalTool::Ytdlp);
         assert_eq!(cmd2, "winget");
         assert!(args2.contains(&"yt-dlp.yt-dlp"));
+        assert!(args2.contains(&"--source"));
+        assert!(args2.contains(&"winget"));
     }
 
     #[test]

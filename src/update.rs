@@ -1,8 +1,7 @@
-use std::process::Command;
 use std::time::Duration;
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+#[cfg(not(windows))]
+use std::process::Command;
 
 pub const GITHUB_REPO: &str = "shabriafrizal/Harmonyx";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -105,11 +104,27 @@ pub fn open_release_url(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .map_err(|e| format!("Could not open browser: {e}"))?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        // Use native ShellExecuteW directly instead of spawning cmd.exe.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= 32 {
+            return Err("Could not open browser for the release URL.".into());
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]

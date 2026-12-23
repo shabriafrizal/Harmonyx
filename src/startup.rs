@@ -54,10 +54,9 @@ pub fn is_startup_enabled() -> bool {
 /// Hints Windows to page out unused working-set memory when hidden to the tray.
 #[cfg(windows)]
 pub fn trim_working_set() {
-    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     unsafe {
-        K32EmptyWorkingSet(GetCurrentProcess());
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

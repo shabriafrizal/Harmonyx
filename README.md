@@ -67,7 +67,10 @@ Harmony works out of the box for WAV, MP3, FLAC, and OGG files. For extra featur
 - **ffmpeg** (auto-conversion for `m4a`, `opus`, `webm`, `mp4`, etc.)
 - **yt-dlp** (or `youtube-dl`) for URL importing
 
-On Windows, click **Install** right inside **Settings → External Tools** (uses `winget`), or set custom binary paths manually.
+On Windows, click **Install Tools** in the top bar (or **Install Both** inside **Settings → External Tools**) to install official packages via Microsoft WinGet (`--source winget`), or set custom binary paths manually.
+
+## Security & Windows Trust
+Harmony uses native `RegisterHotKey` (no keyboard hooks), native `ShellExecuteW` (no `cmd.exe` spawning), an `asInvoker` Windows manifest with full PE metadata, `SHA256SUMS.txt`, and GitHub SLSA build provenance. See [SECURITY.md](SECURITY.md) for details and optional Authenticode signing setup to remove SmartScreen "Unknown publisher" warnings.
 
 ## Building & Testing
 Requires stable Rust (2021 edition — no nightly toolchain required):

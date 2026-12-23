@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build:
@@ -49,15 +51,36 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package Windows binary
+      - name: Package Windows binary (with optional Authenticode signing)
         if: matrix.is_windows
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $tag = "${{ github.ref_name }}"
           if (-not $tag -or $tag -eq "main") { $tag = "dev" }
           $asset = "Harmony-$tag-${{ matrix.target_label }}.exe"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target\release\harmony.exe" "dist\$asset"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "harmony_sign.pfx"
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+              $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like "*\x64\signtool.exe" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $signtool) { throw "signtool.exe not found on runner" }
+              & $signtool sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\$asset"
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            } finally {
+              if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+            }
+          } else {
+            Write-Host "No WINDOWS_CERT_PFX_BASE64 secret configured; skipping Authenticode signing."
+          }
 
       - name: Package Unix archive
         if: ${{ !matrix.is_windows }}
@@ -95,6 +118,11 @@ jobs:
           sha256sum Harmony-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: artifacts/Harmony-*
+
       - name: Create GitHub Release
         shell: bash
         env:
@@ -107,18 +135,12 @@ jobs:
           A fast, low-idle-RAM native Rust software soundboard for Windows, Linux, and macOS.
 
           ### What's New in ${TAG}
-          - **Per-clip Volume & Trim:** Boost/attenuate clips (0–200%) and trim start/end playback bounds cleanly inside each clip's Customize dialog.
-          - **Categories & Favorites:** Organize clips into custom category tabs plus a dedicated Favorites tab.
-          - **Loop Mode & Exclusive-Play:** Per-clip seamless looping and a global Single vs. Overlap playback mode toggle.
-          - **Waveform Preview Seek Bar:** Single-pass 48-bin peak waveform seek bar with hover time preview and trim boundary markers.
-          - **Custom Clip Colors & Icons:** 8 studio accent swatches and 9 crisp vector icons per clip.
-          - **Profile Export / Import:** Save and share soundboard packs (merge or replace mode with missing-file reporting).
-          - **One-Click External Tool Installer:** Install missing \`ffmpeg\` / \`yt-dlp\` directly from Settings via \`winget\` (with fresh PATH detection).
-          - **GitHub Releases Auto-Update Checker:** Non-blocking startup & manual update check linking straight to the latest release.
-          - **Multi-OS CI Release Builds:** Automated builds for Windows (\`x86_64\`), Linux (\`x86_64\`), and macOS (\`arm64\`).
+          - **Prominent One-Click Tool Installer:** Top-bar **Install Tools** button (with explicit confirmation modal), **Install Both (ffmpeg & yt-dlp)** in Settings, and **Install Missing** in Import URL — strictly using official Microsoft WinGet (\`--source winget\`).
+          - **Windows Security Hardening:** Added proper UAC \`asInvoker\` + Windows 10/11 + PerMonitorV2 DPI manifest (\`app.manifest\`), complete PE version metadata, replaced \`cmd.exe\` URL launching with native \`ShellExecuteW\`, replaced \`K32EmptyWorkingSet\` with standard \`SetProcessWorkingSetSize\`, and removed binary stripping / \`opt-level = "z"\` to reduce Defender ML false positives.
+          - **Verifiable Releases:** Added GitHub SLSA build provenance attestations (\`actions/attest-build-provenance\`) and optional Authenticode signing support in CI.
 
           ### Assets
-          Verify downloads using \`SHA256SUMS.txt\`.
+          Verify downloads using \`SHA256SUMS.txt\` or \`gh attestation verify\`.
           EOF
           gh release create "${TAG}" artifacts/* \
             --title "Harmony ${TAG}" \
