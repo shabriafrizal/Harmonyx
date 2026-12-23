@@ -2,7 +2,7 @@
 
 Harmony is designed to be transparent, minimal, and free of behaviors that trigger antivirus heuristics:
 
-- **No keyboard hooks / keyloggers:** Global hotkeys use Windows' official `RegisterHotKey` API (`global-hotkey`), not low-level `SetWindowsHookEx` hooks.
+- **No keyboard hooks / non-blocking input:** On Windows, global hotkeys use passive Win32 Raw Input (`RIDEV_INPUTSINK` on an `HWND_MESSAGE` window) — Harmony never installs a `SetWindowsHookEx` hook, never blocks or swallows your keystrokes, and ignores keystrokes except to match your configured soundboard shortcuts (or while the **Record Hotkey** modal is explicitly open).
 - **No hidden shell spawning for URLs:** Opening a GitHub release link uses native Win32 `ShellExecuteW` directly (never `cmd.exe /C start`).
 - **Standard least-privilege manifest:** [app.manifest](app.manifest) declares `requestedExecutionLevel level="asInvoker"` (never requests Administrator), Windows 10/11 compatibility, and `PerMonitorV2` DPI awareness.
 - **Explicit user consent:** Auto-start with Windows (`HKCU\...\Run\Harmony`) is **off by default**. Installing `ffmpeg` (`Gyan.FFmpeg`) and `yt-dlp` (`yt-dlp.yt-dlp`) only runs when you explicitly click **Install**, strictly using `--source winget`.

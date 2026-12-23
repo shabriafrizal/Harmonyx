@@ -5,13 +5,13 @@
 <p align="center">A fast, low-idle-RAM software soundboard written in Rust</p>
 
 ## Features
-- **Native dark studio GUI (`eframe`/`egui`)** with responsive card grid, search filter, inline clip rename, drag-and-drop file import, and reorder controls.
+- **Astryx-inspired semantic UI (`eframe`/`egui`):** clean left sidebar navigation rail, spacious sound cards, search across titles & shortcuts, inline clip rename, drag-and-drop import, and **5 switchable themes** (`Neutral Dark`, `Neutral Light`, `Gothic`, `Matcha`, `Warm Stone`).
 - **Waveform seek bar & clip customization:** interactive 48-bin waveform preview with hover timestamp, trim start/end markers, per-clip volume (0–200%), loop toggle, 8 accent colors, and 9 vector icons.
 - **Categories, favorites & profiles:** organize clips into custom category tabs and Favorites, and export/import soundboard profiles (merge or replace).
-- **Dual output devices** (Primary + optional Secondary / Mic virtual cable) with independent volume/mute controls and **Single vs. Overlap** playback mode.
+- **Dual output devices** (Speakers + optional Mic / Virtual Cable) with independent volume/mute controls and **Single vs. Overlap** playback mode.
 - **Low idle RAM:** lazy streaming audio via `rodio` (streams open only during playback and drop immediately when idle), event-driven GUI repainting (0 Hz idle), and working-set trimming when hidden to the system tray.
 - **System tray & Windows startup:** optional **Start with Windows**, **Start minimized to tray** (`--minimized`), and **Close button hides to tray** right in Settings.
-- **Global hotkeys (`RegisterHotKey`):** per-clip play, global Pause/Resume All, and global Stop All with click-to-record UI and duplicate-shortcut conflict detection.
+- **Non-blocking multi-key hotkeys (Windows Raw Input):** passive `RIDEV_INPUTSINK` listener **never blocks or swallows your typing**, supports arbitrary 1–4 key combinations (e.g. `Ctrl+Shift+1`, `Alt+Q+W`, `Numpad5`, `F13`), **multiple bindings per clip/global action**, stuck-key pruning, and a live key-recording modal.
 - **`ffmpeg` auto-conversion & `yt-dlp` import:** non-native formats (`m4a`, `opus`, `webm`, `mp4`, `mkv`, `aac`, `wma`, etc.) auto-convert to seekable FLAC; download audio from URLs (`--no-playlist`); one-click installer via `winget` in Settings.
 - **Auto-update checker:** checks GitHub Releases on startup or on demand from Settings.
 

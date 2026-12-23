@@ -1,28 +1,13 @@
 use crate::audio::format_duration;
+use crate::theme::ThemeTokens;
 use eframe::egui::{
     self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     Vec2,
 };
 use std::time::Duration;
 
-// Studio dark palette
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0B, 0x0E, 0x14);
-pub const BG_PANEL: Color32 = Color32::from_rgb(0x10, 0x14, 0x1D);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x15, 0x1B, 0x26);
-pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(0x1B, 0x23, 0x32);
-pub const BG_CONTROL: Color32 = Color32::from_rgb(0x1F, 0x28, 0x38);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x25, 0x2F, 0x42);
-pub const ACCENT: Color32 = Color32::from_rgb(0x00, 0xB4, 0xFF);
-pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x0A, 0x34, 0x4A);
-pub const PLAYING_GREEN: Color32 = Color32::from_rgb(0x10, 0xB9, 0x81);
-pub const PAUSED_AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-pub const DANGER_RED: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-pub const DANGER_SOFT: Color32 = Color32::from_rgb(0x3F, 0x17, 0x1A);
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEB, 0xF0, 0xF7);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x95, 0xA8);
-
 pub const CLIP_COLOR_PALETTE: &[(&str, [u8; 3])] = &[
-    ("Cyan", [0x00, 0xB4, 0xFF]),
+    ("Blue", [0x3B, 0x82, 0xF6]),
     ("Emerald", [0x10, 0xB9, 0x81]),
     ("Amber", [0xF5, 0x9E, 0x0B]),
     ("Rose", [0xF4, 0x3F, 0x5E]),
@@ -44,42 +29,15 @@ pub const CLIP_ICONS: &[(&str, &str)] = &[
     ("horn", "Horn"),
 ];
 
-pub fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_PANEL;
-    visuals.panel_fill = BG_CANVAS;
-    visuals.extreme_bg_color = BG_CARD;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = BG_CONTROL;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-    visuals.widgets.hovered.bg_fill = BG_CARD_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7));
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-    visuals.widgets.active.bg_fill = ACCENT_SOFT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.selection.bg_fill = ACCENT.linear_multiply(0.35);
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    visuals.window_corner_radius = CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    ctx.set_visuals(visuals);
-}
-
-pub fn tool_badge(ui: &mut egui::Ui, name: &str, found: bool) {
+pub fn tool_badge(ui: &mut egui::Ui, tokens: &ThemeTokens, name: &str, found: bool) {
     let (bg, fg, txt) = if found {
-        (
-            Color32::from_rgb(0x0F, 0x29, 0x22),
-            PLAYING_GREEN,
-            format!("{name}: OK"),
-        )
+        (tokens.positive_soft, tokens.positive, format!("{name}: OK"))
     } else {
-        (DANGER_SOFT, DANGER_RED, format!("{name}: Missing"))
+        (tokens.danger_soft, tokens.danger, format!("{name}: Missing"))
     };
     Frame::NONE
         .fill(bg)
-        .corner_radius(CornerRadius::same(5))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(txt).size(11.0).strong().color(fg));
@@ -93,15 +51,14 @@ pub enum IconKind {
     Stop,
     Restart,
     Loop,
-    Close,
     Star(bool),
     More,
     Speaker(bool),
 }
 
-pub fn paint_brand_mark(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, CornerRadius::same(5), ACCENT_SOFT);
-    let bars = [(0.22, 0.35), (0.50, 0.72), (0.78, 0.48)];
+pub fn paint_brand_mark(painter: &egui::Painter, rect: Rect, tokens: &ThemeTokens) {
+    painter.rect_filled(rect, CornerRadius::same(7), tokens.accent_soft);
+    let bars = [(0.24, 0.35), (0.50, 0.72), (0.76, 0.48)];
     for (fx, fh) in bars {
         let x = rect.left() + rect.width() * fx;
         let half = rect.height() * fh * 0.5;
@@ -110,70 +67,74 @@ pub fn paint_brand_mark(painter: &egui::Painter, rect: Rect) {
                 Pos2::new(x, rect.center().y - half),
                 Pos2::new(x, rect.center().y + half),
             ],
-            Stroke::new(2.4_f32, ACCENT),
+            Stroke::new(2.6_f32, tokens.accent),
         );
     }
 }
 
 pub fn transport_circle_button(
     ui: &mut egui::Ui,
+    size: f32,
     icon: IconKind,
     fill: Color32,
     fg: Color32,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let bg = if resp.hovered() {
         fill.linear_multiply(1.12)
     } else {
         fill
     };
-    ui.painter().circle_filled(rect.center(), 14.5, bg);
-    paint_icon(ui.painter(), rect.shrink(8.0), icon, fg);
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.48, bg);
+    paint_icon(ui.painter(), rect.shrink(size * 0.27), icon, fg);
     resp.on_hover_text(tooltip)
 }
 
 pub fn transport_small_button(
     ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
     icon: IconKind,
     active_tint: Option<Color32>,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let bg = match active_tint {
-        Some(c) => c.linear_multiply(0.22),
-        None if resp.hovered() => BG_CARD_HOVER,
-        None => BG_CONTROL,
+        Some(c) => c.linear_multiply(0.2),
+        None if resp.hovered() => tokens.bg_control_hover,
+        None => tokens.bg_control,
     };
     let border = match active_tint {
         Some(c) => c,
-        None if resp.hovered() => ACCENT,
-        None => BORDER_SUBTLE,
+        None if resp.hovered() => tokens.accent,
+        None => tokens.border_default,
     };
-    let fg = active_tint.unwrap_or(TEXT_PRIMARY);
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    let fg = active_tint.unwrap_or(tokens.text_primary);
+    ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(7),
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
-    paint_icon(ui.painter(), rect.shrink(7.0), icon, fg);
+    paint_icon(ui.painter(), rect.shrink(7.5), icon, fg);
     resp.on_hover_text(tooltip)
 }
 
 pub fn icon_button(
     ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
     icon: IconKind,
     color: Color32,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(4), BG_CONTROL);
+            .rect_filled(rect, CornerRadius::same(6), tokens.bg_control_hover);
     }
-    paint_icon(ui.painter(), rect.shrink(5.0), icon, color);
+    paint_icon(ui.painter(), rect.shrink(5.5), icon, color);
     resp.on_hover_text(tooltip)
 }
 
@@ -183,9 +144,9 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
     match icon {
         IconKind::Play => {
             let pts = vec![
-                Pos2::new(c.x - r * 0.55, c.y - r * 0.85),
-                Pos2::new(c.x - r * 0.55, c.y + r * 0.85),
-                Pos2::new(c.x + r * 0.85, c.y),
+                Pos2::new(c.x - r * 0.5, c.y - r * 0.85),
+                Pos2::new(c.x - r * 0.5, c.y + r * 0.85),
+                Pos2::new(c.x + r * 0.88, c.y),
             ];
             painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
@@ -193,12 +154,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
             let w = r * 0.42;
             let h = r * 0.82;
             painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x - r * 0.45, c.y), Vec2::new(w, h * 2.0)),
+                Rect::from_center_size(Pos2::new(c.x - r * 0.44, c.y), Vec2::new(w, h * 2.0)),
                 CornerRadius::same(1),
                 color,
             );
             painter.rect_filled(
-                Rect::from_center_size(Pos2::new(c.x + r * 0.45, c.y), Vec2::new(w, h * 2.0)),
+                Rect::from_center_size(Pos2::new(c.x + r * 0.44, c.y), Vec2::new(w, h * 2.0)),
                 CornerRadius::same(1),
                 color,
             );
@@ -222,33 +183,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                 .collect();
             painter.add(egui::Shape::line(pts, Stroke::new(1.7_f32, color)));
             let tip = Pos2::new(c.x + start.cos() * r * 0.82, c.y + start.sin() * r * 0.82);
-            painter.circle_filled(tip, 1.8, color);
+            painter.circle_filled(tip, 1.9, color);
         }
         IconKind::Loop => {
-            let w = r * 1.5;
-            let h = r * 0.9;
-            let box_rect = Rect::from_center_size(c, Vec2::new(w, h));
+            let box_rect = Rect::from_center_size(c, Vec2::new(r * 1.5, r * 0.92));
             painter.rect_stroke(
                 box_rect,
                 CornerRadius::same(3),
                 Stroke::new(1.4_f32, color),
                 StrokeKind::Inside,
             );
-            let tip = Pos2::new(box_rect.right(), box_rect.top());
-            painter.circle_filled(tip, 1.8, color);
-            let tip2 = Pos2::new(box_rect.left(), box_rect.bottom());
-            painter.circle_filled(tip2, 1.8, color);
-        }
-        IconKind::Close => {
-            let d = r * 0.72;
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y - d), Pos2::new(c.x + d, c.y + d)],
-                Stroke::new(1.7_f32, color),
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - d, c.y + d), Pos2::new(c.x + d, c.y - d)],
-                Stroke::new(1.7_f32, color),
-            );
+            painter.circle_filled(Pos2::new(box_rect.right(), box_rect.top()), 1.8, color);
+            painter.circle_filled(Pos2::new(box_rect.left(), box_rect.bottom()), 1.8, color);
         }
         IconKind::Star(filled) => {
             let mut pts = Vec::with_capacity(10);
@@ -258,12 +204,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                 pts.push(Pos2::new(c.x + angle.cos() * rad, c.y + angle.sin() * rad));
             }
             if filled {
-                painter.add(egui::Shape::convex_polygon(
-                    pts[..10].to_vec(),
-                    color,
-                    Stroke::NONE,
-                ));
-                // Overlay triangles cleanly for concave star fill.
                 for i in 0..5 {
                     let outer = pts[i * 2];
                     let prev = pts[(i * 2 + 9) % 10];
@@ -334,18 +274,23 @@ pub fn paint_clip_icon(painter: &egui::Painter, rect: Rect, icon_id: &str, color
                 Pos2::new(c.x - r * 0.15, c.y + r),
                 Pos2::new(c.x + r * 0.55, c.y - r * 0.08),
                 Pos2::new(c.x - r * 0.08, c.y - r * 0.08),
+                Pos2::new(c.x + r * 0.15, c.y - r),
             ];
-            painter.add(egui::Shape::line(
-                pts.into_iter().chain(std::iter::once(Pos2::new(c.x + r * 0.15, c.y - r))).collect(),
-                Stroke::new(1.5_f32, color),
-            ));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
         }
         "bell" => {
             let top = Pos2::new(c.x, c.y - r * 0.75);
             let bl = Pos2::new(c.x - r * 0.72, c.y + r * 0.45);
             let br = Pos2::new(c.x + r * 0.72, c.y + r * 0.45);
             painter.add(egui::Shape::line(
-                vec![bl, Pos2::new(c.x - r * 0.42, c.y - r * 0.35), top, Pos2::new(c.x + r * 0.42, c.y - r * 0.35), br, bl],
+                vec![
+                    bl,
+                    Pos2::new(c.x - r * 0.42, c.y - r * 0.35),
+                    top,
+                    Pos2::new(c.x + r * 0.42, c.y - r * 0.35),
+                    br,
+                    bl,
+                ],
                 Stroke::new(1.5_f32, color),
             ));
             painter.circle_filled(Pos2::new(c.x, c.y + r * 0.72), 1.6, color);
@@ -357,19 +302,28 @@ pub fn paint_clip_icon(painter: &egui::Painter, rect: Rect, icon_id: &str, color
                 Stroke::new(1.6_f32, color),
             );
             painter.line_segment(
-                [Pos2::new(c.x, c.y - r * 0.7), Pos2::new(c.x + r * 0.65, c.y - r * 0.45)],
+                [
+                    Pos2::new(c.x, c.y - r * 0.7),
+                    Pos2::new(c.x + r * 0.65, c.y - r * 0.45),
+                ],
                 Stroke::new(1.8_f32, color),
             );
         }
         "mic" => {
-            let body = Rect::from_center_size(Pos2::new(c.x, c.y - r * 0.2), Vec2::new(r * 0.75, r * 1.15));
+            let body = Rect::from_center_size(
+                Pos2::new(c.x, c.y - r * 0.2),
+                Vec2::new(r * 0.75, r * 1.15),
+            );
             painter.rect_filled(body, CornerRadius::same(3), color);
             painter.line_segment(
                 [Pos2::new(c.x, c.y + r * 0.42), Pos2::new(c.x, c.y + r * 0.85)],
                 Stroke::new(1.5_f32, color),
             );
             painter.line_segment(
-                [Pos2::new(c.x - r * 0.4, c.y + r * 0.85), Pos2::new(c.x + r * 0.4, c.y + r * 0.85)],
+                [
+                    Pos2::new(c.x - r * 0.4, c.y + r * 0.85),
+                    Pos2::new(c.x + r * 0.4, c.y + r * 0.85),
+                ],
                 Stroke::new(1.5_f32, color),
             );
         }
@@ -386,7 +340,12 @@ pub fn paint_clip_icon(painter: &egui::Painter, rect: Rect, icon_id: &str, color
         }
         "game" => {
             let pad = Rect::from_center_size(c, Vec2::new(r * 1.85, r * 1.1));
-            painter.rect_stroke(pad, CornerRadius::same(4), Stroke::new(1.5_f32, color), StrokeKind::Inside);
+            painter.rect_stroke(
+                pad,
+                CornerRadius::same(4),
+                Stroke::new(1.5_f32, color),
+                StrokeKind::Inside,
+            );
             painter.circle_filled(Pos2::new(c.x - r * 0.42, c.y), 1.6, color);
             painter.circle_filled(Pos2::new(c.x + r * 0.42, c.y), 1.6, color);
         }
@@ -401,7 +360,6 @@ pub fn paint_clip_icon(painter: &egui::Painter, rect: Rect, icon_id: &str, color
             painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
         }
         _ => {
-            // Default "wave"
             for (dx, fh) in [(-0.62_f32, 0.45_f32), (-0.2, 0.9), (0.22, 0.6), (0.62, 0.35)] {
                 let x = c.x + dx * r;
                 let h = fh * r;
@@ -422,6 +380,7 @@ pub struct WaveformSeekResult {
 #[allow(clippy::too_many_arguments)]
 pub fn waveform_seek_bar(
     ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
     width: f32,
     height: f32,
     waveform: &[u8],
@@ -434,16 +393,16 @@ pub fn waveform_seek_bar(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let painter = ui.painter();
 
-    painter.rect_filled(rect, CornerRadius::same(5), BG_CANVAS);
+    painter.rect_filled(rect, CornerRadius::same(7), tokens.bg_canvas);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(5),
+        CornerRadius::same(7),
         Stroke::new(
             1.0_f32,
             if resp.hovered() || resp.dragged() {
-                accent.linear_multiply(0.55)
+                accent
             } else {
-                BORDER_SUBTLE
+                tokens.border_default
             },
         ),
         StrokeKind::Inside,
@@ -454,10 +413,14 @@ pub fn waveform_seek_bar(
     let trim_start_frac = (trim_start_secs / safe_total).clamp(0.0, 1.0) as f32;
     let trim_end_frac = (trim_end_secs / safe_total).clamp(trim_start_frac as f64, 1.0) as f32;
 
-    let inner = rect.shrink2(Vec2::new(4.0, 3.0));
-    let bins = if waveform.is_empty() { 32 } else { waveform.len() };
+    let inner = rect.shrink2(Vec2::new(6.0, 4.0));
+    let bins = if waveform.is_empty() {
+        36
+    } else {
+        waveform.len()
+    };
     let step = inner.width() / bins as f32;
-    let bar_w = (step * 0.62).clamp(1.5, 4.0);
+    let bar_w = (step * 0.62).clamp(1.6, 4.2);
 
     for i in 0..bins {
         let frac = (i as f32 + 0.5) / bins as f32;
@@ -468,45 +431,43 @@ pub fn waveform_seek_bar(
         };
         let bar_h = (inner.height() * amp).max(3.0);
         let x = inner.left() + (i as f32 + 0.5) * step;
-        let bar_rect = Rect::from_center_size(Pos2::new(x, inner.center().y), Vec2::new(bar_w, bar_h));
+        let bar_rect =
+            Rect::from_center_size(Pos2::new(x, inner.center().y), Vec2::new(bar_w, bar_h));
 
         let in_trim = frac >= trim_start_frac && frac <= trim_end_frac;
         let color = if !in_trim {
-            Color32::from_rgb(0x28, 0x30, 0x3E)
+            tokens.bar_trimmed
         } else if frac <= progress_frac {
             accent
         } else {
-            Color32::from_rgb(0x47, 0x55, 0x6B)
+            tokens.bar_idle
         };
         painter.rect_filled(bar_rect, CornerRadius::same(1), color);
     }
 
-    // Draw trim boundary markers when trimmed.
     if trim_start_frac > 0.01 {
         let tx = inner.left() + inner.width() * trim_start_frac;
         painter.line_segment(
-            [Pos2::new(tx, rect.top() + 1.0), Pos2::new(tx, rect.bottom() - 1.0)],
-            Stroke::new(1.5_f32, PAUSED_AMBER),
+            [Pos2::new(tx, rect.top() + 2.0), Pos2::new(tx, rect.bottom() - 2.0)],
+            Stroke::new(1.8_f32, tokens.warning),
         );
     }
     if trim_end_frac < 0.99 {
         let tx = inner.left() + inner.width() * trim_end_frac;
         painter.line_segment(
-            [Pos2::new(tx, rect.top() + 1.0), Pos2::new(tx, rect.bottom() - 1.0)],
-            Stroke::new(1.5_f32, PAUSED_AMBER),
+            [Pos2::new(tx, rect.top() + 2.0), Pos2::new(tx, rect.bottom() - 2.0)],
+            Stroke::new(1.8_f32, tokens.warning),
         );
     }
 
-    // Playhead hairline
     let px = inner.left() + inner.width() * progress_frac;
     painter.line_segment(
         [Pos2::new(px, rect.top() + 2.0), Pos2::new(px, rect.bottom() - 2.0)],
-        Stroke::new(1.8_f32, TEXT_PRIMARY),
+        Stroke::new(2.0_f32, tokens.text_primary),
     );
 
     let mut dragging_secs = None;
     let mut commit_secs = None;
-
     if let Some(pos) = resp.interact_pointer_pos() {
         let frac = ((pos.x - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64;
         let secs = frac * safe_total;
@@ -523,15 +484,60 @@ pub fn waveform_seek_bar(
         let hx = hover_pos.x.clamp(inner.left(), inner.right());
         painter.line_segment(
             [Pos2::new(hx, rect.top() + 2.0), Pos2::new(hx, rect.bottom() - 2.0)],
-            Stroke::new(1.0_f32, TEXT_MUTED),
+            Stroke::new(1.0_f32, tokens.text_secondary),
         );
         let frac = ((hx - inner.left()) / inner.width()).clamp(0.0, 1.0) as f64;
-        let tip_dur = Duration::from_secs_f64(frac * safe_total);
-        resp.on_hover_text(format!("Seek to {}", format_duration(tip_dur)));
+        resp.on_hover_text(format!(
+            "Seek to {}",
+            format_duration(Duration::from_secs_f64(frac * safe_total))
+        ));
     }
 
     WaveformSeekResult {
         dragging_secs,
         commit_secs,
     }
+}
+
+/// Renders a removable hotkey pill (`Ctrl+Shift+1 x`) with conflict highlighting.
+pub fn hotkey_pill(
+    ui: &mut egui::Ui,
+    tokens: &ThemeTokens,
+    label: &str,
+    has_conflict: bool,
+) -> bool {
+    let mut remove = false;
+    let (bg, border, fg) = if has_conflict {
+        (tokens.danger_soft, tokens.danger, tokens.danger)
+    } else {
+        (tokens.bg_control, tokens.border_default, tokens.text_primary)
+    };
+    Frame::NONE
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(label).monospace().size(10.5).color(fg));
+                if ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new("x").size(10.0).color(tokens.text_secondary),
+                        )
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_text(if has_conflict {
+                        "Duplicate shortcut — click to remove"
+                    } else {
+                        "Remove shortcut"
+                    })
+                    .clicked()
+                {
+                    remove = true;
+                }
+            });
+        });
+    remove
 }

@@ -5,6 +5,7 @@ mod config;
 mod hotkeys;
 mod media;
 mod startup;
+mod theme;
 mod ui;
 mod update;
 mod widgets;
@@ -12,10 +13,10 @@ mod widgets;
 use audio::AudioEngine;
 use config::{config_path, Config};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand};
-use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-use hotkeys::{HotkeyAction, HotkeyRegistry};
+use hotkeys::HotkeyService;
 use single_instance::SingleInstance;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -34,7 +35,7 @@ fn load_app_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), w, h))
 }
 
-fn spawn_event_bridge(
+fn spawn_tray_bridge(
     ctx: egui::Context,
     engine: AudioEngine,
     bridge: Arc<SharedBridgeState>,
@@ -43,7 +44,6 @@ fn spawn_event_bridge(
     stop_id: tray_icon::menu::MenuId,
     quit_id: tray_icon::menu::MenuId,
 ) {
-    let hk_rx = GlobalHotKeyEvent::receiver().clone();
     let tray_rx = TrayIconEvent::receiver().clone();
     let menu_rx = MenuEvent::receiver().clone();
 
@@ -61,39 +61,10 @@ fn spawn_event_bridge(
     };
 
     let _ = std::thread::Builder::new()
-        .name("harmony-events".into())
+        .name("harmony-tray".into())
         .spawn(move || loop {
             if bridge.shutdown.load(Ordering::Relaxed) {
                 break;
-            }
-
-            while let Ok(event) = hk_rx.try_recv() {
-                if event.state != HotKeyState::Pressed {
-                    continue;
-                }
-                let action = bridge
-                    .hotkey_map
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&event.id).copied());
-                match action {
-                    Some(HotkeyAction::PlayClip(clip_id)) => {
-                        let target = bridge
-                            .clip_lookup
-                            .read()
-                            .ok()
-                            .and_then(|m| m.get(&clip_id).cloned());
-                        if let Some(spec) = target {
-                            engine.play_or_restart(clip_id, spec);
-                        }
-                    }
-                    Some(HotkeyAction::PauseResumeAll) => engine.toggle_pause_all(),
-                    Some(HotkeyAction::StopAll) => engine.stop_all(),
-                    None => {}
-                }
-                if bridge.window_visible.load(Ordering::Relaxed) {
-                    ctx.request_repaint();
-                }
             }
 
             while let Ok(event) = tray_rx.try_recv() {
@@ -129,7 +100,7 @@ fn spawn_event_bridge(
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(30));
         });
 }
 
@@ -165,8 +136,8 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Harmony")
-        .with_inner_size([1160.0, 720.0])
-        .with_min_inner_size([740.0, 480.0])
+        .with_inner_size([1200.0, 740.0])
+        .with_min_inner_size([820.0, 520.0])
         .with_visible(!start_hidden);
     if let Some(icon) = viewport_icon {
         viewport = viewport.with_icon(icon);
@@ -183,7 +154,14 @@ fn main() -> eframe::Result<()> {
         "Harmony",
         options,
         Box::new(move |cc| {
-            let (hotkeys, hk_warn) = HotkeyRegistry::new();
+            let bridge = Arc::new(SharedBridgeState::new(!start_hidden));
+            let (record_tx, record_rx) = mpsc::channel();
+            let (hotkeys, hk_warn) = HotkeyService::start(
+                engine.clone(),
+                Arc::clone(&bridge.clip_lookup),
+                record_tx,
+                cc.egui_ctx.clone(),
+            );
 
             let tray_menu = Menu::new();
             let show_item = MenuItem::new("Show / Hide", true, None);
@@ -208,8 +186,7 @@ fn main() -> eframe::Result<()> {
                     .ok()
             })();
 
-            let bridge = Arc::new(SharedBridgeState::new(!start_hidden));
-            spawn_event_bridge(
+            spawn_tray_bridge(
                 cc.egui_ctx.clone(),
                 engine.clone(),
                 Arc::clone(&bridge),
@@ -224,7 +201,7 @@ fn main() -> eframe::Result<()> {
             }
 
             Ok(Box::new(HarmonyApp::new(
-                cc, config, engine, hotkeys, bridge, tray_icon, hk_warn,
+                cc, config, engine, hotkeys, record_rx, bridge, tray_icon, hk_warn,
             )))
         }),
     )
