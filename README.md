@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="res/logo.png" />
+  <img src="res/logo.png" alt="Harmonyx" width="420" />
 </p>
 
 <p align="center">A fast, low-idle-RAM software soundboard written in Rust</p>
@@ -63,14 +63,14 @@ To inject audio into your microphone for voice applications, select a virtual au
 - https://jackaudio.org/
 
 ## Optional External Tools
-Harmony works out of the box for WAV, MP3, FLAC, and OGG files. For extra features, install:
+Harmonyx works out of the box for WAV, MP3, FLAC, and OGG files. For extra features, install:
 - **ffmpeg** (auto-conversion for `m4a`, `opus`, `webm`, `mp4`, etc.)
 - **yt-dlp** (or `youtube-dl`) for URL importing
 
 On Windows, click **Install Tools** in the top bar (or **Install Both** inside **Settings → External Tools**) to install official packages via Microsoft WinGet (`--source winget`), or set custom binary paths manually.
 
 ## Security & Windows Trust
-Harmony uses passive Windows Raw Input (`RIDEV_INPUTSINK` — no keyboard hooks, never intercepts typing), native `ShellExecuteW` (no `cmd.exe` spawning), an `asInvoker` Windows manifest with full PE metadata, `SHA256SUMS.txt`, and GitHub SLSA build provenance. See [SECURITY.md](SECURITY.md) for details and optional Authenticode signing setup to remove SmartScreen "Unknown publisher" warnings.
+Harmonyx uses passive Windows Raw Input (`RIDEV_INPUTSINK` — no keyboard hooks, never intercepts typing), native `ShellExecuteW` (no `cmd.exe` spawning), an `asInvoker` Windows manifest with full PE metadata, `SHA256SUMS.txt`, and GitHub SLSA build provenance. See [SECURITY.md](SECURITY.md) for details and optional Authenticode signing setup to remove SmartScreen "Unknown publisher" warnings.
 
 ## Building & Testing
 Requires stable Rust (2021 edition — no nightly toolchain required):
@@ -83,7 +83,7 @@ cargo build --release
 Pass `--minimized` to launch straight into the system tray:
 
 ```shell
-target\release\harmony.exe --minimized
+target\release\harmonyx.exe --minimized
 ```
 
-Config, cache, and downloads are stored in `Documents/Harmony/`. Existing v0.1.4 and v1.0 `harmony.ron` files migrate automatically.
+Config, cache, and downloads are stored in `Documents/Harmonyx/`. Existing Harmony (`Documents/Harmony/harmony.ron`) and v0.1.4/v1.0 configs migrate automatically.

@@ -1,6 +1,6 @@
 [package]
-name = "harmony-rs"
-version = "2.0.1"
+name = "harmonyx"
+version = "2.1.0"
 authors = ["Axel Kappel <axel.e.kappel@gmail.com>"]
 edition = "2021"
 license = "Apache-2.0"
@@ -8,7 +8,7 @@ description = "A lightweight, low-idle-RAM software soundboard written in Rust"
 repository = "https://github.com/shabriafrizal/Harmonyx"
 
 [[bin]]
-name = "harmony"
+name = "harmonyx"
 path = "src/main.rs"
 
 [dependencies]
@@ -52,9 +52,9 @@ opt-level = 3
 lto = "thin"
 
 [package.metadata.winres]
-CompanyName = "Harmony Contributors"
-InternalName = "harmony"
-OriginalFilename = "Harmony.exe"
-FileDescription = "Harmony Software Soundboard"
-LegalCopyright = "Copyright © 2021-2026 Harmony Contributors"
-ProductName = "Harmony"
+CompanyName = "Harmonyx Contributors"
+InternalName = "harmonyx"
+OriginalFilename = "Harmonyx.exe"
+FileDescription = "Harmonyx Software Soundboard"
+LegalCopyright = "Copyright © 2021-2026 Harmonyx Contributors"
+ProductName = "Harmonyx"

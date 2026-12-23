@@ -3,7 +3,9 @@ use std::path::Path;
 #[cfg(windows)]
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-const RUN_VALUE_NAME: &str = "Harmony";
+const RUN_VALUE_NAME: &str = "Harmonyx";
+#[cfg(windows)]
+const LEGACY_RUN_VALUE_NAME: &str = "Harmony";
 
 pub fn format_startup_command(exe_path: &Path, start_minimized: bool) -> String {
     if start_minimized {
@@ -25,16 +27,19 @@ pub fn set_startup_enabled(enabled: bool, start_minimized: bool) -> Result<(), S
 
     if enabled {
         let exe = std::env::current_exe()
-            .map_err(|e| format!("Could not resolve Harmony executable path: {e}"))?;
+            .map_err(|e| format!("Could not resolve Harmonyx executable path: {e}"))?;
         let cmd = format_startup_command(&exe, start_minimized);
         key.set_value(RUN_VALUE_NAME, &cmd)
             .map_err(|e| format!("Could not write startup entry: {e}"))?;
+        // Remove legacy Harmony startup key so it does not launch alongside Harmonyx.
+        let _ = key.delete_value(LEGACY_RUN_VALUE_NAME);
     } else {
         match key.delete_value(RUN_VALUE_NAME) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("Could not remove startup entry: {e}")),
         }
+        let _ = key.delete_value(LEGACY_RUN_VALUE_NAME);
     }
     Ok(())
 }
@@ -80,14 +85,14 @@ mod tests {
 
     #[test]
     fn test_format_startup_command_with_and_without_minimized() {
-        let exe = Path::new(r"C:\Program Files\Harmony\harmony.exe");
+        let exe = Path::new(r"C:\Program Files\Harmonyx\harmonyx.exe");
         assert_eq!(
             format_startup_command(exe, false),
-            r#""C:\Program Files\Harmony\harmony.exe""#
+            r#""C:\Program Files\Harmonyx\harmonyx.exe""#
         );
         assert_eq!(
             format_startup_command(exe, true),
-            r#""C:\Program Files\Harmony\harmony.exe" --minimized"#
+            r#""C:\Program Files\Harmonyx\harmonyx.exe" --minimized"#
         );
     }
 }

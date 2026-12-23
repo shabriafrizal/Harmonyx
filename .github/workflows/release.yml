@@ -65,12 +65,12 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           if (-not $tag -or $tag -eq "main") { $tag = "dev" }
-          $asset = "Harmony-$tag-${{ matrix.target_label }}.exe"
+          $asset = "Harmonyx-$tag-${{ matrix.target_label }}.exe"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target\release\harmony.exe" "dist\$asset"
+          Copy-Item "target\release\harmonyx.exe" "dist\$asset"
 
           if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
-            $pfxPath = Join-Path $env:RUNNER_TEMP "harmony_sign.pfx"
+            $pfxPath = Join-Path $env:RUNNER_TEMP "harmonyx_sign.pfx"
             try {
               [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
               $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
@@ -93,10 +93,10 @@ jobs:
         run: |
           tag="${{ github.ref_name }}"
           if [ -z "$tag" ] || [ "$tag" = "main" ]; then tag="dev"; fi
-          asset="Harmony-${tag}-${{ matrix.target_label }}.tar.gz"
+          asset="Harmonyx-${tag}-${{ matrix.target_label }}.tar.gz"
           mkdir -p dist staging
-          cp target/release/harmony README.md LICENSE staging/
-          tar -czf "dist/${asset}" -C staging harmony README.md LICENSE
+          cp target/release/harmonyx README.md LICENSE staging/
+          tar -czf "dist/${asset}" -C staging harmonyx README.md LICENSE
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -120,14 +120,14 @@ jobs:
         shell: bash
         run: |
           cd artifacts
-          ls -lh Harmony-*
-          sha256sum Harmony-* > SHA256SUMS.txt
+          ls -lh Harmonyx-*
+          sha256sum Harmonyx-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: artifacts/Harmony-*
+          subject-path: artifacts/Harmonyx-*
 
       - name: Create GitHub Release
         shell: bash
@@ -136,22 +136,23 @@ jobs:
         run: |
           TAG="${{ github.ref_name }}"
           cat > release_notes.md <<EOF
-          ## Harmony ${TAG}
+          ## Harmonyx ${TAG}
 
           A fast, low-idle-RAM native Rust software soundboard.
 
           ### Highlights in ${TAG}
-          - **Reinvented Zero-OpenGL Poppins UI (≤10 MB RAM target):** Replaced \`eframe\`/\`egui\`/OpenGL with a pure-CPU \`winit\` + \`softbuffer\` + \`fontdue\` renderer using embedded **Poppins** fonts, crisp anti-aliased vector icons, left sidebar navigation, 3-column tactile pad grid with glowing emerald active pad, and a floating Studio Audio Dock.
-          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks typing, supports arbitrary 1–4 key combinations, multiple shortcuts per clip/global action, stuck-key pruning, and a live **Record Hotkey** modal.
-          - **5 Switchable Themes:** \`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, and \`Warm Stone\`.
-          - **Waveform Preview & Clip Customization:** 48-bin waveform seek bar, per-clip volume (0–200%), trim range, loop mode, categories/favorites, custom colors & icons, and profile export/import.
-          - **One-Click \`ffmpeg\` & \`yt-dlp\` Installer:** Official Microsoft WinGet (\`--source winget\`) with explicit confirmation modal.
-          - **Windows Security Hardening & Provenance:** UAC \`asInvoker\` manifest, full PE metadata, native \`ShellExecuteW\`, \`SHA256SUMS.txt\`, and GitHub SLSA build provenance.
+          - **Harmonyx Rebrand & New Logo:** Rebranded binary, PE metadata, manifest, startup entry, config path (\`Documents/Harmonyx/harmonyx.ron\` with automatic migration from \`Documents/Harmony/harmony.ron\`), crisp cobalt-to-cyan waveform app/tray/EXE icon, and Yin-Yang README wordmark.
+          - **Visual Waveform Trim Editor:** Interactive **Edit Sound** modal with emerald **START** / amber **END** draggable handles, hatched cut-off regions, Start/Length/End pills, sample-accurate trimmed **Preview** (\`skip_duration\` / \`take_duration\`), sub-second ruler ticks, and **Cancel / Apply** confirmation flow.
+          - **Zero-OpenGL Poppins UI (≤10 MB RAM target):** Pure-CPU \`winit\` + \`softbuffer\` + \`fontdue\` renderer with embedded **Poppins** fonts, pixel-exact centering, crisp vector icons, and floating Studio Audio Dock.
+          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks typing, supports 1–4 key combos, multiple shortcuts per clip/action, and live **Record Hotkey** modal.
+          - **Tray Quit & Single-Instance Wake:** Clean tray exit, \`menu_on_left_click(false)\`, **Quit Harmonyx** button in Settings, and second launch wakes/focuses the existing instance.
+          - **5 Switchable Themes, One-Click Tools & Security Hardening:** \`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, \`Warm Stone\`, official WinGet installer for \`ffmpeg\`/\`yt-dlp\`, \`asInvoker\` manifest, \`SHA256SUMS.txt\`, and SLSA provenance.
 
           ### Assets
-          Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo shabriafrizal/Harmonyx\`.
-          Note: Close any older running Harmony instance before launching ${TAG} (single-instance guard).
+          Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`.
+          Note: Close any older running Harmony/Harmonyx instance before launching ${TAG} (single-instance guard).
           EOF
           gh release create "${TAG}" artifacts/* \
-            --title "Harmony ${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Harmonyx ${TAG}" \
             --notes-file release_notes.md

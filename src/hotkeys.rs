@@ -553,8 +553,8 @@ mod platform {
                 });
             }
 
-            let _ = std::thread::Builder::new().name("harmony-rawinput".into()).spawn(move || unsafe {
-                let class_name: Vec<u16> = OsStr::new("HarmonyRawInputWindow").encode_wide().chain(Some(0)).collect();
+            let _ = std::thread::Builder::new().name("harmonyx-rawinput".into()).spawn(move || unsafe {
+                let class_name: Vec<u16> = OsStr::new("HarmonyxRawInputWindow").encode_wide().chain(Some(0)).collect();
                 let hinstance = GetModuleHandleW(null());
                 let wc = WNDCLASSEXW {
                     cbSize: size_of::<WNDCLASSEXW>() as u32,

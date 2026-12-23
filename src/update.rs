@@ -81,7 +81,7 @@ pub fn check_latest_release(repo: &str, current_version: &str) -> Result<UpdateS
         .build();
     let resp = agent
         .get(&url)
-        .set("User-Agent", &format!("Harmony/{current_version}"))
+        .set("User-Agent", &format!("Harmonyx/{current_version}"))
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Update check failed: {e}"))?;
@@ -173,12 +173,12 @@ mod tests {
     fn test_parse_github_release_json_valid_and_rejects_bad_url() {
         let valid = r#"{
             "tag_name": "v1.2.0",
-            "name": "Harmony v1.2.0",
+            "name": "Harmonyx v1.2.0",
             "html_url": "https://github.com/shabriafrizal/Harmonyx/releases/tag/v1.2.0"
         }"#;
         let info = parse_github_release_json(valid).unwrap();
         assert_eq!(info.tag_name, "v1.2.0");
-        assert_eq!(info.name, "Harmony v1.2.0");
+        assert_eq!(info.name, "Harmonyx v1.2.0");
 
         let bad_url = r#"{
             "tag_name": "v1.2.0",

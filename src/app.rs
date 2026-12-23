@@ -134,6 +134,7 @@ enum HitAction {
     DismissUpdate,
     DismissToast(usize),
     CloseModal,
+    ApplyEditModal,
     CancelCapture,
     SubmitUrl,
     InstallTools(Vec<ExternalTool>),
@@ -147,6 +148,7 @@ enum HitAction {
     ImportProfile(bool),
     BrowseTool(ExternalTool),
     ResetTrim(u64),
+    PreviewTrim(u64),
     ResetClipVolume(u64),
     SetClipColor(u64, Option<[u8; 3]>),
     SetClipIcon(u64, String),
@@ -169,6 +171,14 @@ enum DragKind {
     ClipVol(u64),
     TrimStart(u64, f64),
     TrimEnd(u64, f64),
+    TrimPick(u64, f64),
+}
+
+fn format_time_precise(ms: u64) -> String {
+    let mins = ms / 60_000;
+    let secs = (ms % 60_000) / 1000;
+    let hundredths = (ms % 1000) / 10;
+    format!("{mins}:{secs:02}.{hundredths:02}")
 }
 
 struct Toast {
@@ -230,7 +240,7 @@ fn read_clipboard_text() -> Option<String> {
 }
 
 fn load_window_icon() -> Option<winit::window::Icon> {
-    let bytes = include_bytes!("../res/logo.png");
+    let bytes = include_bytes!("../res/icon.png");
     let img = image::load_from_memory(bytes)
         .ok()?
         .resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
@@ -239,7 +249,7 @@ fn load_window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
-pub struct HarmonyApp {
+pub struct HarmonyxApp {
     window: Option<Arc<Window>>,
     context: Option<softbuffer::Context<Arc<Window>>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
@@ -269,13 +279,14 @@ pub struct HarmonyApp {
     active_drag: Option<(DragKind, Rect)>,
     seek_drafts: HashMap<u64, f64>,
     hits: Vec<HitZone>,
-    slider_zones: Vec<(DragKind, Rect)>,
+    slider_zones: Vec<(DragKind, Rect, Rect)>,
     dropdown: Option<(DropdownKind, Rect)>,
     show_url_modal: bool,
     url_input: String,
     show_install_modal: bool,
     show_settings_modal: bool,
     edit_clip_id: Option<u64>,
+    edit_backup: Option<ClipEntry>,
     ffmpeg_input: String,
     ytdlp_input: String,
     tool_ffmpeg: Option<PathBuf>,
@@ -297,7 +308,7 @@ pub struct HarmonyApp {
     quit_requested: bool,
 }
 
-impl HarmonyApp {
+impl HarmonyxApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         proxy: EventLoopProxy<AppUserEvent>,
@@ -354,6 +365,7 @@ impl HarmonyApp {
             show_install_modal: false,
             show_settings_modal: false,
             edit_clip_id: None,
+            edit_backup: None,
             ffmpeg_input,
             ytdlp_input,
             tool_ffmpeg: None,
@@ -405,7 +417,7 @@ impl HarmonyApp {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title("Harmony")
+            .with_title("Harmonyx")
             .with_inner_size(LogicalSize::new(1120.0_f64, 680.0_f64))
             .with_min_inner_size(LogicalSize::new(860.0_f64, 540.0_f64));
         if let Some(icon) = load_window_icon() {
@@ -944,7 +956,6 @@ impl HarmonyApp {
                     c.category = cat;
                 }
                 self.dropdown = None;
-                self.save_config();
             }
             HitAction::ToggleMute(primary) => {
                 if primary {
@@ -993,6 +1004,7 @@ impl HarmonyApp {
                 self.save_config();
             }
             HitAction::OpenEditModal(id) => {
+                self.edit_backup = self.config.clips.iter().find(|c| c.id == id).cloned();
                 self.edit_clip_id = Some(id);
                 self.dropdown = None;
             }
@@ -1047,12 +1059,33 @@ impl HarmonyApp {
                 }
             }
             HitAction::CloseModal => {
+                if let Some(orig) = self.edit_backup.take() {
+                    if let Some(c) = self.config.clips.iter_mut().find(|cl| cl.id == orig.id) {
+                        *c = orig.clone();
+                    }
+                    self.engine.set_clip_volume(orig.id, orig.volume);
+                    self.engine.set_clip_trim(
+                        orig.id,
+                        Duration::from_millis(orig.trim_start_ms),
+                        orig.trim_end_ms.map(Duration::from_millis),
+                    );
+                    self.sync_bridge_clips();
+                }
                 self.show_url_modal = false;
                 self.show_install_modal = false;
                 self.show_settings_modal = false;
                 self.edit_clip_id = None;
                 self.dropdown = None;
                 self.focused_field = TextField::None;
+            }
+            HitAction::ApplyEditModal => {
+                self.edit_backup = None;
+                self.edit_clip_id = None;
+                self.dropdown = None;
+                self.focused_field = TextField::None;
+                self.sync_bridge_clips();
+                self.save_config();
+                self.push_toast("Sound changes applied.".into(), false);
             }
             HitAction::CancelCapture => {
                 self.capture_target = None;
@@ -1097,9 +1130,9 @@ impl HarmonyApp {
             HitAction::CheckUpdatesNow => self.start_update_check(true),
             HitAction::ExportProfile => {
                 if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Export Harmony Profile")
-                    .add_filter("Harmony Profile", &["ron"])
-                    .set_file_name("harmony-profile.ron")
+                    .set_title("Export Harmonyx Profile")
+                    .add_filter("Harmonyx Profile", &["ron"])
+                    .set_file_name("harmonyx-profile.ron")
                     .save_file()
                 {
                     let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Profile");
@@ -1112,7 +1145,7 @@ impl HarmonyApp {
             HitAction::ImportProfile(replace) => {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_title(if replace { "Import (Replace)" } else { "Import (Merge)" })
-                    .add_filter("Harmony Profile", &["ron"])
+                    .add_filter("Harmonyx Profile", &["ron"])
                     .pick_file()
                 {
                     if replace {
@@ -1160,7 +1193,19 @@ impl HarmonyApp {
                 }
                 self.engine.set_clip_trim(id, Duration::ZERO, None);
                 self.sync_bridge_clips();
-                self.save_config();
+            }
+            HitAction::PreviewTrim(id) => {
+                let is_playing = self
+                    .engine
+                    .snapshot()
+                    .clips
+                    .get(&id)
+                    .is_some_and(|s| s.status == ClipStatus::Playing);
+                if is_playing {
+                    self.engine.stop_clip(id);
+                } else if let Some(c) = self.config.clips.iter().find(|c| c.id == id) {
+                    self.engine.restart(id, spec_for_clip(c));
+                }
             }
             HitAction::ResetClipVolume(id) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
@@ -1168,19 +1213,16 @@ impl HarmonyApp {
                 }
                 self.engine.set_clip_volume(id, 1.0);
                 self.sync_bridge_clips();
-                self.save_config();
             }
             HitAction::SetClipColor(id, color) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
                     c.color = color;
                 }
-                self.save_config();
             }
             HitAction::SetClipIcon(id, icon) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
                     c.icon = Some(icon);
                 }
-                self.save_config();
             }
             HitAction::MoveClip(id, delta) => {
                 if let Some(i) = self.config.clips.iter().position(|c| c.id == id) {
@@ -1193,6 +1235,7 @@ impl HarmonyApp {
             }
             HitAction::DeleteClip(id) => {
                 self.engine.stop_clip(id);
+                self.edit_backup = None;
                 self.edit_clip_id = None;
                 if let Some(i) = self.config.clips.iter().position(|c| c.id == id) {
                     let removed = self.config.clips.remove(i);
@@ -1232,7 +1275,18 @@ impl HarmonyApp {
                 );
             }
             DragKind::Seek(id, total) => {
-                self.seek_drafts.insert(id, frac as f64 * total);
+                let (min_s, max_s) = self
+                    .config
+                    .clips
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| {
+                        let (ts, te) = c.effective_trim_ms();
+                        (ts as f64 / 1000.0, te as f64 / 1000.0)
+                    })
+                    .unwrap_or((0.0, total));
+                let target = (frac as f64 * total).clamp(min_s, max_s.max(min_s));
+                self.seek_drafts.insert(id, target);
             }
             DragKind::ClipVol(id) => {
                 let vol = frac * 2.0;
@@ -1244,7 +1298,9 @@ impl HarmonyApp {
             DragKind::TrimStart(id, total_ms) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
                     let end = c.trim_end_ms.unwrap_or(c.duration_ms);
-                    c.trim_start_ms = ((frac as f64 * total_ms).round() as u64).min(end);
+                    let min_gap = 50u64.min(c.duration_ms);
+                    let max_start = end.saturating_sub(min_gap);
+                    c.trim_start_ms = ((frac as f64 * total_ms).round() as u64).min(max_start);
                     self.engine.set_clip_trim(
                         id,
                         Duration::from_millis(c.trim_start_ms),
@@ -1254,7 +1310,9 @@ impl HarmonyApp {
             }
             DragKind::TrimEnd(id, total_ms) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
-                    let v = ((frac as f64 * total_ms).round() as u64).clamp(c.trim_start_ms, c.duration_ms);
+                    let min_gap = 50u64.min(c.duration_ms);
+                    let min_end = c.trim_start_ms.saturating_add(min_gap).min(c.duration_ms);
+                    let v = ((frac as f64 * total_ms).round() as u64).clamp(min_end, c.duration_ms);
                     c.trim_end_ms = Some(v);
                     self.engine.set_clip_trim(
                         id,
@@ -1263,6 +1321,7 @@ impl HarmonyApp {
                     );
                 }
             }
+            DragKind::TrimPick(_, _) => {}
         }
         self.request_redraw();
     }
@@ -1278,9 +1337,11 @@ impl HarmonyApp {
                         }
                     }
                 }
-                DragKind::MasterVol(_) | DragKind::ClipVol(_) | DragKind::TrimStart(_, _) | DragKind::TrimEnd(_, _) => {
-                    self.sync_bridge_clips();
+                DragKind::MasterVol(_) => {
                     self.save_config();
+                }
+                DragKind::ClipVol(_) | DragKind::TrimStart(_, _) | DragKind::TrimEnd(_, _) | DragKind::TrimPick(_, _) => {
+                    self.sync_bridge_clips();
                 }
             }
             self.request_redraw();
@@ -1341,7 +1402,7 @@ impl HarmonyApp {
                 let mut canvas = Canvas::new(&mut buffer, size.width as usize, size.height as usize);
                 canvas.clear(t.bg_canvas);
 
-                let sidebar_w = 214.0;
+                let sidebar_w = 222.0;
                 let topbar_h = 62.0;
                 let dock_h = 74.0;
 
@@ -1368,7 +1429,7 @@ impl HarmonyApp {
 
                 // Modals
                 if self.edit_clip_id.is_some() {
-                    self.render_edit_modal(&mut canvas, w, h, &t);
+                    self.render_edit_modal(&mut canvas, w, h, &snapshot, &t);
                 } else if self.show_install_modal {
                     self.render_install_modal(&mut canvas, w, h, &t);
                 } else if self.show_url_modal {
@@ -1404,14 +1465,15 @@ impl HarmonyApp {
         c.fill_rect(area, t.bg_sidebar);
         c.fill_rect(Rect::new(area.right() - 1.0, area.y, 1.0, area.h), t.border_default);
 
-        // Brand mark + Harmony title + version badge
+        // Brand mark + Harmonyx wordmark + version badge
         let badge = Rect::new(area.x + 16.0, area.y + 16.0, 34.0, 34.0);
         c.fill_rounded_rect(badge, 9.0, t.accent);
         draw_icon(c, badge.shrink(7.0), Icon::BrandWave, Color::WHITE);
-        self.fonts.draw_text_centered_y(c, badge.right() + 10.0, badge.cy(), "Harmony", 17.0, true, t.text_primary);
+        let hx = self.fonts.draw_text_centered_y(c, badge.right() + 9.0, badge.cy(), "Harmony", 16.5, true, t.text_primary);
+        self.fonts.draw_text_centered_y(c, badge.right() + 9.0 + hx, badge.cy(), "x", 16.5, true, t.accent);
         let ver_txt = format!("v{CURRENT_VERSION}");
         let vw = self.fonts.measure(&ver_txt, 10.0, false) + 12.0;
-        let ver_rect = Rect::new(area.right() - vw - 14.0, badge.cy() - 9.0, vw, 18.0);
+        let ver_rect = Rect::new(area.right() - vw - 12.0, badge.cy() - 9.0, vw, 18.0);
         c.fill_rounded_rect(ver_rect, 9.0, t.bg_control);
         self.fonts.draw_text_centered(c, ver_rect, &ver_txt, 10.0, false, t.text_secondary);
 
@@ -1675,7 +1737,7 @@ impl HarmonyApp {
             let card = Rect::new(area.cx() - 220.0, area.cy() - 110.0, 440.0, 220.0);
             c.fill_rounded_rect(card, 16.0, t.bg_surface);
             c.stroke_rounded_rect(card, 16.0, 1.0, t.border_default);
-            self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 24.0, card.w, 28.0), "Welcome to Harmony", 20.0, true, t.text_primary);
+            self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 24.0, card.w, 28.0), "Welcome to Harmonyx", 20.0, true, t.text_primary);
             self.fonts.draw_text_centered(c, Rect::new(card.x, card.y + 60.0, card.w, 22.0), "Drop audio files here, add from disk, or import from YouTube.", 12.5, false, t.text_secondary);
 
             let add_r = Rect::new(card.cx() - 134.0, card.y + 114.0, 128.0, 38.0);
@@ -1792,11 +1854,19 @@ impl HarmonyApp {
 
         // Row 2: Waveform seek bar + timestamp
         let total_secs = (clip.duration_ms as f64 / 1000.0).max(0.01);
+        let (ts_ms, te_ms) = clip.effective_trim_ms();
+        let trim_s_secs = ts_ms as f64 / 1000.0;
+        let trim_e_secs = (te_ms as f64 / 1000.0).max(trim_s_secs);
         let cur_secs = self
             .seek_drafts
             .get(&clip.id)
             .copied()
-            .unwrap_or_else(|| state.map(|s| s.position.as_secs_f64()).unwrap_or(0.0).min(total_secs));
+            .unwrap_or_else(|| {
+                state
+                    .map(|s| s.position.as_secs_f64())
+                    .unwrap_or(trim_s_secs)
+                    .clamp(trim_s_secs, total_secs)
+            });
         let time_str = if playing || paused || self.seek_drafts.contains_key(&clip.id) {
             format!("{} / {}", format_duration(Duration::from_secs_f64(cur_secs)), format_duration(Duration::from_millis(clip.duration_ms)))
         } else {
@@ -1804,10 +1874,9 @@ impl HarmonyApp {
         };
         let tw = self.fonts.measure(&time_str, 11.0, false);
         let wf_r = Rect::new(rect.x + 14.0, rect.y + 62.0, (rect.w - 36.0 - tw).max(60.0), 28.0);
-        let (ts_ms, te_ms) = clip.effective_trim_ms();
         let prog = (cur_secs / total_secs).clamp(0.0, 1.0) as f32;
-        let tr_s = (ts_ms as f64 / 1000.0 / total_secs).clamp(0.0, 1.0) as f32;
-        let tr_e = (te_ms as f64 / 1000.0 / total_secs).clamp(tr_s as f64, 1.0) as f32;
+        let tr_s = (trim_s_secs / total_secs).clamp(0.0, 1.0) as f32;
+        let tr_e = (trim_e_secs / total_secs).clamp(tr_s as f64, 1.0) as f32;
 
         let bins = if clip.waveform.is_empty() { 40 } else { clip.waveform.len() };
         let step = wf_r.w / bins as f32;
@@ -1828,10 +1897,10 @@ impl HarmonyApp {
             c.fill_rounded_rect(Rect::new(bx, wf_r.cy() - bh * 0.5, bw, bh), 1.0, col);
         }
         if tr_s > 0.01 {
-            c.fill_rect(Rect::new(wf_r.x + wf_r.w * tr_s, wf_r.y + 2.0, 1.5, wf_r.h - 4.0), t.warning);
+            c.fill_rect(Rect::new(wf_r.x + wf_r.w * tr_s, wf_r.y + 2.0, 2.0, wf_r.h - 4.0), t.positive);
         }
         if tr_e < 0.99 {
-            c.fill_rect(Rect::new(wf_r.x + wf_r.w * tr_e, wf_r.y + 2.0, 1.5, wf_r.h - 4.0), t.warning);
+            c.fill_rect(Rect::new(wf_r.x + wf_r.w * tr_e, wf_r.y + 2.0, 2.0, wf_r.h - 4.0), t.warning);
         }
         if playing || paused || wf_r.contains(self.mouse_x, self.mouse_y) {
             let px = wf_r.x + wf_r.w * prog;
@@ -1839,8 +1908,9 @@ impl HarmonyApp {
         }
         self.fonts.draw_text_centered_y(c, rect.right() - 14.0 - tw, wf_r.cy(), &time_str, 11.0, false, if playing { t.text_primary } else { t.text_secondary });
 
-        let click_secs = ((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs;
-        self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r));
+        let click_secs = (((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs)
+            .clamp(trim_s_secs, trim_e_secs);
+        self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r, wf_r));
         self.hits.push(HitZone { rect: wf_r, action: HitAction::SeekClip(clip.id, click_secs) });
 
         // Row 3: Hotkey keycap pills + Loop / Edit icons
@@ -1925,7 +1995,7 @@ impl HarmonyApp {
 
         let ps_r = Rect::new(x, dock.cy() - 10.0, slider_w, 20.0);
         self.draw_slider(c, ps_r, self.config.volume.0, t.accent, t);
-        self.slider_zones.push((DragKind::MasterVol(true), ps_r));
+        self.slider_zones.push((DragKind::MasterVol(true), ps_r, ps_r));
         let p_pct = format!("{:.0}%", self.config.volume.0 * 100.0);
         self.fonts.draw_text_centered_y(c, ps_r.right() + 4.0, dock.cy(), &p_pct, 10.5, false, t.text_secondary);
         x = ps_r.right() + 36.0;
@@ -1951,7 +2021,7 @@ impl HarmonyApp {
 
         let ss_r = Rect::new(x, dock.cy() - 10.0, slider_w, 20.0);
         self.draw_slider(c, ss_r, self.config.volume.1, t.accent, t);
-        self.slider_zones.push((DragKind::MasterVol(false), ss_r));
+        self.slider_zones.push((DragKind::MasterVol(false), ss_r, ss_r));
         let s_pct = format!("{:.0}%", self.config.volume.1 * 100.0);
         self.fonts.draw_text_centered_y(c, ss_r.right() + 4.0, dock.cy(), &s_pct, 10.5, false, t.text_secondary);
 
@@ -2092,83 +2162,244 @@ impl HarmonyApp {
         self.draw_button(c, Rect::new(card.right() - 240.0, card.bottom() - 48.0, 82.0, 34.0), "Close", false, false, HitAction::CloseModal, t);
     }
 
-    fn render_edit_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
+    fn render_edit_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, snap: &PlaybackSnapshot, t: &ThemeTokens) {
         let Some(id) = self.edit_clip_id else { return; };
         let Some(clip) = self.config.clips.iter().find(|cl| cl.id == id).cloned() else {
             self.edit_clip_id = None;
             return;
         };
-        let card = self.draw_modal_shell(c, w, h, 470.0, 420.0, "Edit Sound", t);
-        let mut y = card.y + 62.0;
+        let card = self.draw_modal_shell(c, w, h, 592.0, 534.0, "Edit Sound", t);
+        let pad = 22.0;
+        let inner_w = card.w - pad * 2.0;
 
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "Display Name", 11.5, true, t.text_secondary);
-        let name_r = Rect::new(card.x + 20.0, y + 18.0, card.w - 40.0, 32.0);
+        // Display name (card.y + 56 .. +105)
+        let name_y = card.y + 56.0;
+        self.fonts.draw_text_centered_y(c, card.x + pad, name_y + 6.0, "DISPLAY NAME", 10.0, true, t.text_secondary);
+        let name_r = Rect::new(card.x + pad, name_y + 17.0, inner_w, 32.0);
         self.draw_text_input(c, name_r, &clip.name, "Sound name", self.focused_field == TextField::EditClipName(id), t);
         self.hits.push(HitZone { rect: name_r, action: HitAction::FocusTextField(TextField::EditClipName(id)) });
-        y += 62.0;
 
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, &format!("Volume: {:.0}%", clip.volume * 100.0), 11.5, true, t.text_secondary);
-        let vs_r = Rect::new(card.x + 20.0, y + 20.0, card.w - 110.0, 20.0);
+        // Volume slider row (card.y + 114 .. +153)
+        let vol_y = card.y + 114.0;
+        self.fonts.draw_text_centered_y(c, card.x + pad, vol_y + 6.0, "VOLUME", 10.0, true, t.text_secondary);
+        let reset_vol_r = Rect::new(card.right() - pad - 108.0, vol_y + 16.0, 108.0, 26.0);
+        let vol_pct = format!("{:.0}%", clip.volume * 100.0);
+        let vs_r = Rect::new(card.x + pad, vol_y + 19.0, inner_w - 166.0, 20.0);
         self.draw_slider(c, vs_r, clip.volume * 0.5, t.accent, t);
-        self.slider_zones.push((DragKind::ClipVol(id), vs_r));
-        self.draw_button(c, Rect::new(card.right() - 80.0, y + 16.0, 60.0, 26.0), "100%", false, false, HitAction::ResetClipVolume(id), t);
-        y += 52.0;
+        self.slider_zones.push((DragKind::ClipVol(id), vs_r, vs_r));
+        self.fonts.draw_text_centered_y(c, vs_r.right() + 10.0, vs_r.cy(), &vol_pct, 12.0, true, t.text_primary);
+        self.draw_button(c, reset_vol_r, "Reset to 100%", false, false, HitAction::ResetClipVolume(id), t);
 
-        let total_s = (clip.duration_ms as f64 / 1000.0).max(0.1);
+        // TRIM AUDIO panel (card.y + 164 .. +338)
+        let trim_box = Rect::new(card.x + pad, card.y + 164.0, inner_w, 174.0);
+        c.fill_rounded_rect(trim_box, 12.0, t.bg_canvas);
+        c.stroke_rounded_rect(trim_box, 12.0, 1.0, t.border_default);
+
+        self.fonts.draw_text_centered_y(c, trim_box.x + 14.0, trim_box.y + 16.0, "TRIM AUDIO", 10.0, true, t.text_secondary);
+
+        let total_ms = clip.duration_ms.max(1);
         let (ts_ms, te_ms) = clip.effective_trim_ms();
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, &format!("Trim: {:.2}s - {:.2}s", ts_ms as f64 / 1000.0, te_ms as f64 / 1000.0), 11.5, true, t.text_secondary);
-        let ts_r = Rect::new(card.x + 20.0, y + 20.0, (card.w - 120.0) * 0.5 - 6.0, 20.0);
-        let te_r = Rect::new(ts_r.right() + 12.0, y + 20.0, ts_r.w, 20.0);
-        self.draw_slider(c, ts_r, (ts_ms as f64 / 1000.0 / total_s) as f32, t.warning, t);
-        self.draw_slider(c, te_r, (te_ms as f64 / 1000.0 / total_s) as f32, t.warning, t);
-        self.slider_zones.push((DragKind::TrimStart(id, total_s * 1000.0), ts_r));
-        self.slider_zones.push((DragKind::TrimEnd(id, total_s * 1000.0), te_r));
-        self.draw_button(c, Rect::new(card.right() - 80.0, y + 16.0, 60.0, 26.0), "Reset", false, false, HitAction::ResetTrim(id), t);
-        y += 54.0;
+        let len_ms = te_ms.saturating_sub(ts_ms);
+        let tr_s = (ts_ms as f32 / total_ms as f32).clamp(0.0, 1.0);
+        let tr_e = (te_ms as f32 / total_ms as f32).clamp(tr_s, 1.0);
 
-        // Category dropdown
-        let cat_r = Rect::new(card.x + 100.0, y, 180.0, 30.0);
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, cat_r.cy(), "Category", 11.5, true, t.text_secondary);
+        // Info pills + Preview / Reset buttons
+        let pill_y = trim_box.y + 30.0;
+        let start_lbl = format!("Start  {}", format_time_precise(ts_ms));
+        let len_lbl = format!("Length  {:.2}s", len_ms as f64 / 1000.0);
+        let end_lbl = format!("End  {}", format_time_precise(te_ms));
+
+        let mut px = trim_box.x + 14.0;
+        for (txt, bg, fg) in [
+            (&start_lbl, t.positive_soft, t.positive),
+            (&len_lbl, t.bg_control, t.text_primary),
+            (&end_lbl, t.warning_soft, t.warning),
+        ] {
+            let pw = self.fonts.measure(txt, 11.0, true) + 18.0;
+            let pr = Rect::new(px, pill_y, pw, 24.0);
+            c.fill_rounded_rect(pr, 12.0, bg);
+            self.fonts.draw_text_centered(c, pr, txt, 11.0, true, fg);
+            px += pw + 8.0;
+        }
+
+        let reset_r = Rect::new(trim_box.right() - 14.0 - 58.0, pill_y - 2.0, 58.0, 28.0);
+        self.draw_button(c, reset_r, "Reset", false, false, HitAction::ResetTrim(id), t);
+
+        let playing = snap.clips.get(&id).is_some_and(|s| s.status == ClipStatus::Playing);
+        let prev_r = Rect::new(reset_r.x - 8.0 - 88.0, pill_y - 2.0, 88.0, 28.0);
+        let prev_hov = prev_r.contains(self.mouse_x, self.mouse_y);
+        let (p_bg, p_fg, p_icon, p_lbl) = if playing {
+            (if prev_hov { t.danger.lerp(Color::WHITE, 0.12) } else { t.danger }, Color::WHITE, Icon::Stop, "Stop")
+        } else {
+            (if prev_hov { t.positive.lerp(Color::WHITE, 0.12) } else { t.positive }, Color::rgb(0x06, 0x1A, 0x14), Icon::Play, "Preview")
+        };
+        c.fill_rounded_rect(prev_r, 8.0, p_bg);
+        draw_icon(c, Rect::new(prev_r.x + 12.0, prev_r.cy() - 5.5, 11.0, 11.0), p_icon, p_fg);
+        self.fonts.draw_text_centered_y(c, prev_r.x + 29.0, prev_r.cy(), p_lbl, 11.5, true, p_fg);
+        self.hits.push(HitZone { rect: prev_r, action: HitAction::PreviewTrim(id) });
+
+        // Interactive waveform track with top START / END grab tabs
+        let wf = Rect::new(trim_box.x + 14.0, trim_box.y + 84.0, trim_box.w - 28.0, 62.0);
+        let start_x = wf.x + wf.w * tr_s;
+        let end_x = wf.x + wf.w * tr_e;
+
+        c.fill_rounded_rect(wf, 8.0, t.bg_sidebar);
+        c.stroke_rounded_rect(wf, 8.0, 1.0, t.border_default);
+
+        // Kept region soft highlight
+        let kept_w = (end_x - start_x).max(2.0);
+        c.fill_rect(Rect::new(start_x, wf.y + 1.0, kept_w, wf.h - 2.0), t.accent.with_alpha(28));
+
+        // Subtle diagonal hatching on cut-off left & right regions
+        let hatch_col = t.text_secondary.with_alpha(36);
+        let draw_hatch = |canvas: &mut Canvas<'_>, region: Rect| {
+            if region.w <= 2.0 { return; }
+            let prev = canvas.clip;
+            canvas.clip = prev.intersect(region);
+            let step = 8.0_f32;
+            let mut hx = region.x - region.h;
+            while hx < region.right() + region.h {
+                canvas.draw_line_aa(hx, region.bottom(), hx + region.h, region.y, 1.0, hatch_col);
+                hx += step;
+            }
+            canvas.clip = prev;
+        };
+        draw_hatch(c, Rect::new(wf.x + 1.0, wf.y + 1.0, (start_x - wf.x - 1.0).max(0.0), wf.h - 2.0));
+        draw_hatch(c, Rect::new(end_x, wf.y + 1.0, (wf.right() - end_x - 1.0).max(0.0), wf.h - 2.0));
+
+        // Waveform bars: muted outside trim, vibrant blue->cyan gradient inside kept region
+        let bins = if clip.waveform.is_empty() { 48 } else { clip.waveform.len() };
+        let step = (wf.w - 8.0) / bins as f32;
+        let bw = (step * 0.56).clamp(2.0, 5.0);
+        let cyan = Color::rgb(0x38, 0xBD, 0xF8);
+        for i in 0..bins {
+            let f = (i as f32 + 0.5) / bins as f32;
+            let amp = if clip.waveform.is_empty() { 0.3 } else { (clip.waveform[i] as f32 / 100.0).max(0.10) };
+            let bh = ((wf.h - 12.0) * amp).max(4.0);
+            let bx = wf.x + 4.0 + (i as f32 + 0.5) * step - bw * 0.5;
+            let col = if f < tr_s || f > tr_e {
+                t.bar_trimmed
+            } else {
+                let g = ((f - tr_s) / (tr_e - tr_s).max(0.01)).clamp(0.0, 1.0);
+                t.accent.lerp(cyan, g)
+            };
+            c.fill_rounded_rect(Rect::new(bx, wf.cy() - bh * 0.5, bw, bh), 1.5, col);
+        }
+
+        // Top & bottom borders of the kept range
+        c.fill_rect(Rect::new(start_x, wf.y, kept_w, 1.5), t.accent.lerp(cyan, 0.4));
+        c.fill_rect(Rect::new(start_x, wf.bottom() - 1.5, kept_w, 1.5), t.accent.lerp(cyan, 0.4));
+
+        // Live white playhead during preview/playback (clamped to kept range)
+        let cur_ms = snap
+            .clips
+            .get(&id)
+            .map(|s| s.position.as_millis() as u64)
+            .unwrap_or(ts_ms)
+            .clamp(ts_ms, te_ms);
+        let play_x = wf.x + wf.w * (cur_ms as f32 / total_ms as f32).clamp(tr_s, tr_e);
+        if playing {
+            c.fill_rect(Rect::new(play_x - 1.0, wf.y, 2.0, wf.h), Color::WHITE);
+        }
+
+        // Vertical emerald START & amber END lines
+        c.fill_rect(Rect::new(start_x - 1.5, wf.y - 2.0, 3.0, wf.h + 4.0), t.positive);
+        c.fill_rect(Rect::new(end_x - 1.5, wf.y - 2.0, 3.0, wf.h + 4.0), t.warning);
+
+        // Top pill grab tabs (separated horizontally so START and END never overlap)
+        let s_tab_w = 50.0;
+        let e_tab_w = 40.0;
+        let mut s_tab_x = (start_x - s_tab_w * 0.5).clamp(wf.x, wf.right() - s_tab_w - e_tab_w - 4.0);
+        let mut e_tab_x = (end_x - e_tab_w * 0.5).clamp(wf.x + s_tab_w + 4.0, wf.right() - e_tab_w);
+        if e_tab_x < s_tab_x + s_tab_w + 4.0 {
+            let mid = (start_x + end_x) * 0.5;
+            s_tab_x = (mid - s_tab_w - 2.0).clamp(wf.x, wf.right() - s_tab_w - e_tab_w - 4.0);
+            e_tab_x = (s_tab_x + s_tab_w + 4.0).min(wf.right() - e_tab_w);
+        }
+        let s_tab = Rect::new(s_tab_x, wf.y - 22.0, s_tab_w, 18.0);
+        let e_tab = Rect::new(e_tab_x, wf.y - 22.0, e_tab_w, 18.0);
+        c.fill_rounded_rect(s_tab, 5.0, t.positive);
+        self.fonts.draw_text_centered(c, s_tab, "START", 9.5, true, Color::rgb(0x06, 0x1A, 0x14));
+        c.fill_rounded_rect(e_tab, 5.0, t.warning);
+        self.fonts.draw_text_centered(c, e_tab, "END", 9.5, true, Color::rgb(0x1C, 0x11, 0x02));
+
+        // Time ruler ticks under waveform (sub-second precision for clips < 10s)
+        let ruler_y = wf.bottom() + 4.0;
+        for i in 0..=4 {
+            let f = i as f32 / 4.0;
+            let tick_ms = (total_ms as f32 * f).round() as u64;
+            let rx = wf.x + wf.w * f;
+            c.fill_rect(Rect::new(rx - 0.5, ruler_y, 1.0, 4.0), t.border_strong);
+            let lbl = if total_ms < 10_000 {
+                format_time_precise(tick_ms)
+            } else {
+                format_duration(Duration::from_millis(tick_ms))
+            };
+            let lw = self.fonts.measure(&lbl, 9.5, false);
+            let lx = (rx - lw * 0.5).clamp(wf.x, wf.right() - lw);
+            self.fonts.draw_text_centered_y(c, lx, ruler_y + 12.0, &lbl, 9.5, false, t.text_secondary);
+        }
+
+        // Register drag zones: fallback track picks nearest handle, explicit tabs/lines win on top
+        let total_ms_f = total_ms as f64;
+        self.slider_zones.push((DragKind::TrimPick(id, total_ms_f), wf, wf));
+        self.slider_zones.push((DragKind::TrimStart(id, total_ms_f), Rect::new(start_x - 14.0, wf.y, 28.0, wf.h), wf));
+        self.slider_zones.push((DragKind::TrimEnd(id, total_ms_f), Rect::new(end_x - 14.0, wf.y, 28.0, wf.h), wf));
+        self.slider_zones.push((DragKind::TrimStart(id, total_ms_f), s_tab.expand(4.0), wf));
+        self.slider_zones.push((DragKind::TrimEnd(id, total_ms_f), e_tab.expand(4.0), wf));
+
+        // Side-by-side Category dropdown & Color swatches (card.y + 350 .. +399)
+        let cat_y = card.y + 350.0;
+        self.fonts.draw_text_centered_y(c, card.x + pad, cat_y + 6.0, "CATEGORY", 10.0, true, t.text_secondary);
+        let cat_r = Rect::new(card.x + pad, cat_y + 17.0, 196.0, 32.0);
         c.fill_rounded_rect(cat_r, 7.0, t.bg_control);
         c.stroke_rounded_rect(cat_r, 7.0, 1.0, t.border_default);
         let cat_lbl = if clip.category.is_empty() { "Uncategorized" } else { &clip.category };
         self.fonts.draw_text_ellipsis_centered_y(c, cat_r.x + 10.0, cat_r.cy(), cat_r.w - 30.0, cat_lbl, 12.0, false, t.text_primary);
         draw_icon(c, Rect::new(cat_r.right() - 18.0, cat_r.cy() - 5.0, 10.0, 10.0), Icon::ChevronDown, t.text_secondary);
         self.hits.push(HitZone { rect: cat_r, action: HitAction::ToggleDropdown(DropdownKind::ClipCategory(id), cat_r) });
-        y += 42.0;
 
-        // Color swatches
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 11.0, "Color", 11.5, true, t.text_secondary);
-        let mut sx = card.x + 100.0;
+        let col_x = cat_r.right() + 22.0;
+        self.fonts.draw_text_centered_y(c, col_x, cat_y + 6.0, "COLOR", 10.0, true, t.text_secondary);
+        let mut sx = col_x;
+        let sw_y = cat_y + 22.0;
         for (_, rgb) in CLIP_COLOR_PALETTE {
-            let sr = Rect::new(sx, y, 22.0, 22.0);
+            let sr = Rect::new(sx, sw_y, 22.0, 22.0);
             c.fill_circle(sr.cx(), sr.cy(), 9.0, Color::rgb(rgb[0], rgb[1], rgb[2]));
             if clip.color == Some(*rgb) {
-                c.stroke_circle(sr.cx(), sr.cy(), 11.0, 1.8, t.text_primary);
+                c.stroke_circle(sr.cx(), sr.cy(), 11.5, 1.8, t.text_primary);
             }
             self.hits.push(HitZone { rect: sr, action: HitAction::SetClipColor(id, Some(*rgb)) });
-            sx += 28.0;
+            sx += 26.0;
         }
-        self.draw_button(c, Rect::new(sx + 6.0, y - 2.0, 62.0, 26.0), "Default", false, false, HitAction::SetClipColor(id, None), t);
-        y += 38.0;
+        self.draw_button(c, Rect::new(sx + 6.0, sw_y - 2.0, 62.0, 26.0), "Default", false, false, HitAction::SetClipColor(id, None), t);
 
-        // Vector icons
-        self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 14.0, "Icon", 11.5, true, t.text_secondary);
-        let mut ix = card.x + 100.0;
+        // Icon picker row (card.y + 410 .. +457)
+        let icon_y = card.y + 410.0;
+        self.fonts.draw_text_centered_y(c, card.x + pad, icon_y + 6.0, "ICON", 10.0, true, t.text_secondary);
+        let mut ix = card.x + pad;
+        let ic_y = icon_y + 17.0;
         for (icon_id, _) in CLIP_ICON_LIST {
-            let ir = Rect::new(ix, y, 28.0, 28.0);
+            let ir = Rect::new(ix, ic_y, 30.0, 30.0);
             let sel = clip.icon.as_deref().unwrap_or("wave") == *icon_id;
-            c.fill_rounded_rect(ir, 6.0, if sel { t.accent_soft } else { t.bg_control });
-            c.stroke_rounded_rect(ir, 6.0, 1.0, if sel { t.accent } else { t.border_default });
-            draw_icon(c, ir.shrink(6.0), clip_icon_from_id(icon_id), if sel { t.accent } else { t.text_primary });
+            c.fill_rounded_rect(ir, 7.0, if sel { t.accent_soft } else { t.bg_control });
+            c.stroke_rounded_rect(ir, 7.0, 1.0, if sel { t.accent } else { t.border_default });
+            draw_icon(c, ir.shrink(6.5), clip_icon_from_id(icon_id), if sel { t.accent } else { t.text_primary });
             self.hits.push(HitZone { rect: ir, action: HitAction::SetClipIcon(id, (*icon_id).to_string()) });
-            ix += 34.0;
+            ix += 36.0;
         }
 
-        // Bottom row: Move Up / Down + Delete
-        self.draw_button(c, Rect::new(card.x + 20.0, card.bottom() - 48.0, 88.0, 32.0), "Move Up", false, false, HitAction::MoveClip(id, -1), t);
-        self.draw_button(c, Rect::new(card.x + 116.0, card.bottom() - 48.0, 98.0, 32.0), "Move Down", false, false, HitAction::MoveClip(id, 1), t);
-        self.draw_button(c, Rect::new(card.right() - 134.0, card.bottom() - 48.0, 114.0, 32.0), "Remove Sound", false, true, HitAction::DeleteClip(id), t);
+        // Footer divider & buttons (15px clear gap below Icon row; card.y + 484 .. +516)
+        c.fill_rect(Rect::new(card.x + pad, card.y + 472.0, inner_w, 1.0), t.border_default);
+        let footer_y = card.y + 484.0;
+        self.draw_button(c, Rect::new(card.x + pad, footer_y, 84.0, 32.0), "Move Up", false, false, HitAction::MoveClip(id, -1), t);
+        self.draw_button(c, Rect::new(card.x + pad + 92.0, footer_y, 94.0, 32.0), "Move Down", false, false, HitAction::MoveClip(id, 1), t);
+        self.draw_button(c, Rect::new(card.x + pad + 194.0, footer_y, 114.0, 32.0), "Remove Sound", false, true, HitAction::DeleteClip(id), t);
+
+        let apply_r = Rect::new(card.right() - pad - 84.0, footer_y, 84.0, 32.0);
+        let cancel_r = Rect::new(apply_r.x - 8.0 - 76.0, footer_y, 76.0, 32.0);
+        self.draw_button(c, cancel_r, "Cancel", false, false, HitAction::CloseModal, t);
+        self.draw_button(c, apply_r, "Apply", true, false, HitAction::ApplyEditModal, t);
     }
 
     fn render_settings_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
@@ -2178,9 +2409,9 @@ impl HarmonyApp {
         self.fonts.draw_text_centered_y(c, card.x + 20.0, y + 6.0, "STARTUP & SYSTEM TRAY", 10.5, true, t.accent);
         y += 22.0;
         for (checked, lbl, act) in [
-            (self.config.settings.start_with_windows, "Start Harmony automatically with Windows", HitAction::ToggleStartWithWindows),
+            (self.config.settings.start_with_windows, "Start Harmonyx automatically with Windows", HitAction::ToggleStartWithWindows),
             (self.config.settings.start_minimized, "Start minimized to tray (lowest RAM)", HitAction::ToggleStartMinimized),
-            (self.config.settings.close_to_tray, "Close button hides Harmony to tray", HitAction::ToggleCloseToTray),
+            (self.config.settings.close_to_tray, "Close button hides Harmonyx to tray", HitAction::ToggleCloseToTray),
         ] {
             let r = Rect::new(card.x + 20.0, y, card.w - 40.0, 24.0);
             let box_r = Rect::new(r.x, r.cy() - 8.5, 17.0, 17.0);
@@ -2270,7 +2501,7 @@ impl HarmonyApp {
         self.fonts.draw_text_centered_y(c, box_r.right() + 10.0, cr.cy(), "Check GitHub Releases on startup", 12.0, false, t.text_primary);
         self.hits.push(HitZone { rect: cr, action: HitAction::ToggleCheckUpdates });
 
-        self.draw_button(c, Rect::new(card.right() - 134.0, card.bottom() - 44.0, 114.0, 30.0), "Quit Harmony", false, true, HitAction::QuitApp, t);
+        self.draw_button(c, Rect::new(card.right() - 142.0, card.bottom() - 44.0, 122.0, 30.0), "Quit Harmonyx", false, true, HitAction::QuitApp, t);
     }
 
     fn render_dropdown(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
@@ -2339,12 +2570,25 @@ impl HarmonyApp {
         c.fill_rect(Rect::new(0.0, 0.0, w, h), t.bg_canvas.with_alpha(215));
         let inner = Rect::new(28.0, 28.0, w - 56.0, h - 56.0);
         c.stroke_rounded_rect(inner, 16.0, 2.5, t.accent);
-        self.fonts.draw_text_centered(c, inner, "Drop audio or video files to add to Harmony", 20.0, true, t.text_primary);
+        self.fonts.draw_text_centered(c, inner, "Drop audio or video files to add to Harmonyx", 20.0, true, t.text_primary);
     }
 
     fn try_start_slider_drag(&mut self, px: f32, py: f32) -> bool {
-        if let Some((kind, rect)) = self.slider_zones.iter().rev().find(|(_, r)| r.contains(px, py)).cloned() {
-            self.active_drag = Some((kind, rect));
+        if let Some((mut kind, _, axis_rect)) = self.slider_zones.iter().rev().find(|(_, hit, _)| hit.contains(px, py)).cloned() {
+            if let DragKind::TrimPick(id, total_ms) = kind {
+                if let Some(c) = self.config.clips.iter().find(|cl| cl.id == id) {
+                    let (ts, te) = c.effective_trim_ms();
+                    let click_ms = ((px - axis_rect.x) / axis_rect.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_ms;
+                    let ds = (click_ms - ts as f64).abs();
+                    let de = (click_ms - te as f64).abs();
+                    kind = if ds <= de {
+                        DragKind::TrimStart(id, total_ms)
+                    } else {
+                        DragKind::TrimEnd(id, total_ms)
+                    };
+                }
+            }
+            self.active_drag = Some((kind, axis_rect));
             self.apply_drag(px);
             return true;
         }
@@ -2352,7 +2596,7 @@ impl HarmonyApp {
     }
 }
 
-impl ApplicationHandler<AppUserEvent> for HarmonyApp {
+impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.start_hidden && self.window.is_none() {
             self.create_window(event_loop);

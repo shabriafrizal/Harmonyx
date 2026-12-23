@@ -116,6 +116,7 @@ struct ActiveClip {
     primary: Sink,
     secondary: Option<Sink>,
     spec: ClipPlaySpec,
+    base_offset: Duration,
     paused: bool,
     last_pos: Duration,
 }
@@ -128,7 +129,7 @@ impl ActiveClip {
     }
 
     fn current_pos(&self) -> Duration {
-        clamp_seek_position(self.primary.get_pos(), self.spec.duration)
+        clamp_seek_position(self.base_offset + self.primary.get_pos(), self.spec.duration)
     }
 
     fn set_volumes(&self, master_primary: f32, master_secondary: f32) {
@@ -283,6 +284,11 @@ impl WorkerState {
         } else {
             clamp_seek_position(offset, spec.duration)
         };
+        let end_opt = if spec.trim_end.is_some() && trim_end > target {
+            Some(trim_end)
+        } else {
+            None
+        };
 
         let primary_handle = &self
             .primary_stream
@@ -293,6 +299,7 @@ impl WorkerState {
             primary_handle,
             &spec.path,
             target,
+            end_opt,
             (master_p * clip_vol).clamp(0.0, 2.0),
             start_paused,
         )?;
@@ -302,6 +309,7 @@ impl WorkerState {
                 sec_handle,
                 &spec.path,
                 target,
+                end_opt,
                 (master_s * clip_vol).clamp(0.0, 2.0),
                 start_paused,
             ) {
@@ -319,6 +327,7 @@ impl WorkerState {
             primary,
             secondary,
             spec: spec.clone(),
+            base_offset: target,
             paused: start_paused,
             last_pos: target,
         })
@@ -356,25 +365,19 @@ impl WorkerState {
     }
 
     fn seek_clip(&mut self, clip_id: u64, spec: ClipPlaySpec, target: Duration) {
-        let clamped = clamp_seek_position(target, spec.duration);
-        if let Some(clip) = self.active_clips.get_mut(&clip_id) {
-            let mut ok = clip.primary.try_seek(clamped).is_ok();
-            if ok {
-                if let Some(sec) = &clip.secondary {
-                    ok = sec.try_seek(clamped).is_ok();
-                }
-            }
-            if ok {
-                clip.last_pos = clamped;
-                self.last_error = None;
-                return;
-            }
-            let was_paused = clip.paused;
-            let clip_spec = clip.spec.clone();
-            self.start_clip(clip_id, clip_spec, clamped, was_paused);
+        let active_info = self
+            .active_clips
+            .get(&clip_id)
+            .map(|c| (c.paused, c.spec.clone()));
+        let (was_paused, effective_spec) = active_info.unwrap_or((false, spec));
+        let (trim_start, trim_end) = effective_spec.effective_bounds();
+        let clamped = if trim_end > trim_start {
+            target.clamp(trim_start, trim_end)
         } else {
-            self.start_clip(clip_id, spec, clamped, false);
-        }
+            clamp_seek_position(target, effective_spec.duration)
+        };
+        // Reopen with skip_duration/take_duration so trim bounds and base_offset stay sample-accurate.
+        self.start_clip(clip_id, effective_spec, clamped, was_paused);
     }
 
     fn tick_active_clips(&mut self) {
@@ -405,20 +408,6 @@ impl WorkerState {
         }
 
         for (id, spec, start) in to_loop {
-            if let Some(clip) = self.active_clips.get_mut(&id) {
-                if !clip.is_finished() {
-                    let mut ok = clip.primary.try_seek(start).is_ok();
-                    if ok {
-                        if let Some(sec) = &clip.secondary {
-                            ok = sec.try_seek(start).is_ok();
-                        }
-                    }
-                    if ok {
-                        clip.last_pos = start;
-                        continue;
-                    }
-                }
-            }
             self.start_clip(id, spec, start, false);
         }
 
@@ -430,25 +419,37 @@ impl WorkerState {
     fn handle_command(&mut self, cmd: AudioCommand) -> bool {
         match cmd {
             AudioCommand::PlayOrRestart { clip_id, spec } => {
+                let (trim_start, trim_end) = spec.effective_bounds();
                 if let Some(clip) = self.active_clips.get_mut(&clip_id) {
                     if clip.paused {
-                        clip.play();
+                        if clip.last_pos < trim_start
+                            || (trim_end > trim_start && clip.last_pos >= trim_end)
+                        {
+                            self.start_clip(clip_id, spec, trim_start, false);
+                        } else {
+                            clip.play();
+                        }
                         return true;
                     }
                 }
-                let (start, _) = spec.effective_bounds();
-                self.start_clip(clip_id, spec, start, false);
+                self.start_clip(clip_id, spec, trim_start, false);
             }
             AudioCommand::TogglePlayPause { clip_id, spec } => {
+                let (trim_start, trim_end) = spec.effective_bounds();
                 if let Some(clip) = self.active_clips.get_mut(&clip_id) {
                     if clip.paused {
-                        clip.play();
+                        if clip.last_pos < trim_start
+                            || (trim_end > trim_start && clip.last_pos >= trim_end)
+                        {
+                            self.start_clip(clip_id, spec, trim_start, false);
+                        } else {
+                            clip.play();
+                        }
                     } else {
                         clip.pause();
                     }
                 } else {
-                    let (start, _) = spec.effective_bounds();
-                    self.start_clip(clip_id, spec, start, false);
+                    self.start_clip(clip_id, spec, trim_start, false);
                 }
             }
             AudioCommand::Restart { clip_id, spec } => {
@@ -487,9 +488,22 @@ impl WorkerState {
                 trim_start,
                 trim_end,
             } => {
-                if let Some(clip) = self.active_clips.get_mut(&clip_id) {
+                let should_stop = if let Some(clip) = self.active_clips.get_mut(&clip_id) {
                     clip.spec.trim_start = trim_start;
                     clip.spec.trim_end = trim_end;
+                    let (ts, te) = clip.spec.effective_bounds();
+                    let pos = if clip.paused { clip.last_pos } else { clip.current_pos() };
+                    pos < ts || (te > ts && pos >= te)
+                } else {
+                    false
+                };
+                if should_stop {
+                    if let Some(clip) = self.active_clips.remove(&clip_id) {
+                        clip.stop();
+                    }
+                    if self.active_clips.is_empty() {
+                        self.drop_streams();
+                    }
                 }
             }
             AudioCommand::SetExclusivePlay { enabled } => {
@@ -590,6 +604,7 @@ fn create_sink_at(
     handle: &OutputStreamHandle,
     path: &Path,
     offset: Duration,
+    trim_end: Option<Duration>,
     volume: f32,
     start_paused: bool,
 ) -> Result<Sink, String> {
@@ -598,12 +613,21 @@ fn create_sink_at(
         .map_err(|e| format!("Could not decode {}: {e}", path.display()))?;
     let sink = Sink::try_new(handle).map_err(|e| format!("Could not create audio sink: {e}"))?;
     sink.set_volume(volume);
-    if start_paused {
-        sink.pause();
-    }
-    sink.append(source);
-    if offset > Duration::ZERO {
-        let _ = sink.try_seek(offset);
+    // Pause before appending so zero samples before trim_start can leak out.
+    sink.pause();
+    match (offset > Duration::ZERO, trim_end.filter(|&e| e > offset)) {
+        (true, Some(end)) => {
+            sink.append(source.skip_duration(offset).take_duration(end.saturating_sub(offset)));
+        }
+        (true, None) => {
+            sink.append(source.skip_duration(offset));
+        }
+        (false, Some(end)) => {
+            sink.append(source.take_duration(end));
+        }
+        (false, None) => {
+            sink.append(source);
+        }
     }
     if !start_paused {
         sink.play();
@@ -630,7 +654,7 @@ impl AudioEngine {
         let worker_snapshot = Arc::clone(&snapshot);
 
         let _ = std::thread::Builder::new()
-            .name("harmony-audio".into())
+            .name("harmonyx-audio".into())
             .spawn(move || {
                 let mut state = WorkerState {
                     primary_device,
@@ -653,7 +677,7 @@ impl AudioEngine {
                             Err(_) => false,
                         }
                     } else {
-                        match rx.recv_timeout(Duration::from_millis(80)) {
+                        match rx.recv_timeout(Duration::from_millis(25)) {
                             Ok(cmd) => state.handle_command(cmd),
                             Err(RecvTimeoutError::Timeout) => true,
                             Err(RecvTimeoutError::Disconnected) => false,
@@ -895,7 +919,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("harmony_probe_{nanos}.wav"));
+        let path = std::env::temp_dir().join(format!("harmonyx_probe_{nanos}.wav"));
         write_test_wav(&path, 44_100, 1.0, 440.0);
         let probe = probe_audio_info(&path).unwrap();
         let ms = probe.duration.as_millis();
@@ -981,5 +1005,60 @@ mod tests {
         assert!(!snap.any_playing);
         assert!(!snap.any_paused);
         engine.shutdown();
+    }
+
+    #[test]
+    fn test_trimmed_source_skips_prefix_and_stops_at_trim_end() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("harmonyx_trim_{nanos}.wav"));
+        let sr = 44_100u32;
+        let total_frames = sr;
+        let data_size = total_frames * 2;
+        let file_size = 36 + data_size;
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&file_size.to_le_bytes()).unwrap();
+            f.write_all(b"WAVE").unwrap();
+            f.write_all(b"fmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&sr.to_le_bytes()).unwrap();
+            f.write_all(&(sr * 2).to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_size.to_le_bytes()).unwrap();
+            for i in 0..total_frames {
+                let t = i as f32 / sr as f32;
+                let s = if (0.4..0.7).contains(&t) {
+                    ((t * 440.0 * std::f32::consts::TAU).sin() * 20_000.0) as i16
+                } else {
+                    0i16
+                };
+                f.write_all(&s.to_le_bytes()).unwrap();
+            }
+        }
+        let file = File::open(&path).unwrap();
+        let src = Decoder::new(BufReader::new(file))
+            .unwrap()
+            .skip_duration(Duration::from_millis(400))
+            .take_duration(Duration::from_millis(300));
+        let samples: Vec<i16> = src.collect();
+        let expected = (sr as f32 * 0.3) as usize;
+        let diff = samples.len().abs_diff(expected);
+        assert!(
+            diff <= expected / 20,
+            "expected ~{expected} trimmed samples, got {}",
+            samples.len()
+        );
+        // First 20ms must already contain tone (no prefix silence leaked).
+        let first_peak = samples.iter().take(882).map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(first_peak > 10_000, "prefix silence leaked into trimmed source: peak={first_peak}");
+        let _ = std::fs::remove_file(&path);
     }
 }

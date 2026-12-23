@@ -461,15 +461,15 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("harmony_bin_test_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("harmonyx_bin_test_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         let fake_override = dir.join("custom_ffmpeg.exe");
         fs::write(&fake_override, b"").unwrap();
 
-        let found = find_binary(fake_override.to_str(), &["nonexistent_harmony_tool_xyz"]);
+        let found = find_binary(fake_override.to_str(), &["nonexistent_harmonyx_tool_xyz"]);
         assert_eq!(found, Some(fake_override));
 
-        let missing = find_binary(Some("C:/no/such/binary.exe"), &["nonexistent_harmony_tool_xyz"]);
+        let missing = find_binary(Some("C:/no/such/binary.exe"), &["nonexistent_harmonyx_tool_xyz"]);
         assert_eq!(missing, None);
 
         let _ = fs::remove_dir_all(&dir);

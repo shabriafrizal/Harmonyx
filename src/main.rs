@@ -10,9 +10,9 @@ mod theme;
 mod update;
 mod canvas;
 
-use app::{AppUserEvent, HarmonyApp};
+use app::{AppUserEvent, HarmonyxApp};
 use audio::AudioEngine;
-use config::{config_path, Config};
+use config::Config;
 use hotkeys::HotkeyService;
 use single_instance::SingleInstance;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use winit::event_loop::{EventLoop, EventLoopProxy};
 
 #[cfg(windows)]
-const SHOW_WINDOW_EVENT_NAME: &str = "Local\\HarmonyShowWindowEvent";
+const SHOW_WINDOW_EVENT_NAME: &str = "Local\\HarmonyxShowWindowEvent";
 
 #[cfg(windows)]
 fn signal_existing_instance() {
@@ -57,7 +57,7 @@ fn spawn_show_window_listener(proxy: EventLoopProxy<AppUserEvent>) {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("harmony-single-instance".into())
+        .name("harmonyx-single-instance".into())
         .spawn(move || loop {
             let res = unsafe { WaitForSingleObject(handle as _, INFINITE) };
             if res == 0 {
@@ -77,7 +77,7 @@ fn signal_existing_instance() {}
 fn spawn_show_window_listener(_proxy: EventLoopProxy<AppUserEvent>) {}
 
 fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
-    let bytes = include_bytes!("../res/logo.png");
+    let bytes = include_bytes!("../res/icon.png");
     let img = image::load_from_memory(bytes)
         .ok()?
         .resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
@@ -89,7 +89,7 @@ fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
     let show = MenuItem::with_id("show", "Show / Hide", true, None);
     let pause = MenuItem::with_id("pause", "Pause / Resume", true, None);
     let stop = MenuItem::with_id("stop", "Stop All", true, None);
-    let quit = MenuItem::with_id("quit", "Quit Harmony", true, None);
+    let quit = MenuItem::with_id("quit", "Quit Harmonyx", true, None);
     let _ = menu.append(&show);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&pause);
@@ -100,7 +100,7 @@ fn build_tray_icon() -> Option<tray_icon::TrayIcon> {
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip("Harmony Soundboard")
+        .with_tooltip("Harmonyx Soundboard")
         .with_icon(icon)
         .build()
         .ok()
@@ -137,7 +137,7 @@ fn install_tray_handlers(proxy: EventLoopProxy<AppUserEvent>) {
 
 fn main() {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
-    let Ok(instance) = SingleInstance::new("Harmony") else {
+    let Ok(instance) = SingleInstance::new("Harmonyx") else {
         return;
     };
     if !instance.is_single() {
@@ -145,7 +145,7 @@ fn main() {
         return;
     }
 
-    let config = Config::load_from_path(&config_path());
+    let config = Config::load_or_migrate();
     let start_hidden = start_minimized_arg || config.settings.start_minimized;
 
     let Ok(event_loop) = EventLoop::<AppUserEvent>::with_user_event().build() else {
@@ -174,7 +174,7 @@ fn main() {
     install_tray_handlers(proxy.clone());
     let tray_icon = build_tray_icon();
 
-    let mut app = HarmonyApp::new(
+    let mut app = HarmonyxApp::new(
         proxy,
         config,
         engine,

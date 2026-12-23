@@ -757,7 +757,7 @@ mod tests {
     #[test]
     fn test_font_engine_measures_poppins_and_caps_cache() {
         let mut fonts = FontEngine::new();
-        let w = fonts.measure("Harmony Soundboard", 14.0, true);
+        let w = fonts.measure("Harmonyx Soundboard", 14.0, true);
         assert!(w > 80.0 && w < 300.0, "unexpected Poppins width: {w}");
         fonts.clear_cache();
         assert!(fonts.cache.is_empty());

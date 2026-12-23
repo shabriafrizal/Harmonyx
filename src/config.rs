@@ -235,7 +235,7 @@ impl Default for ProfileExport {
     fn default() -> Self {
         Self {
             format_version: 1,
-            name: "Harmony Profile".into(),
+            name: "Harmonyx Profile".into(),
             categories: Vec::new(),
             clips: Vec::new(),
             hotkeys: GlobalHotkeys::default(),
@@ -349,6 +349,22 @@ impl Config {
         }
     }
 
+    pub fn load_with_fallback(primary: &Path, legacy: &Path) -> Self {
+        if primary.exists() {
+            return Self::load_from_path(primary);
+        }
+        if legacy.exists() {
+            let cfg = Self::load_from_path(legacy);
+            let _ = cfg.save_to_path(primary);
+            return cfg;
+        }
+        Self::default()
+    }
+
+    pub fn load_or_migrate() -> Self {
+        Self::load_with_fallback(&config_path(), &legacy_harmony_config_path())
+    }
+
     pub fn load_from_path(path: &Path) -> Self {
         let Ok(text) = fs::read_to_string(path) else {
             return Self::default();
@@ -418,7 +434,7 @@ impl Config {
         let text = fs::read_to_string(path)
             .map_err(|e| format!("Could not read profile {}: {e}", path.display()))?;
         let mut profile: ProfileExport = ron::from_str(&text)
-            .map_err(|e| format!("Invalid Harmony profile format: {e}"))?;
+            .map_err(|e| format!("Invalid Harmonyx profile format: {e}"))?;
         profile.hotkeys.sanitize();
 
         if replace {
@@ -462,11 +478,18 @@ pub fn app_data_dir() -> PathBuf {
     let base = UserDirs::new()
         .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("Harmony")
+    base.join("Harmonyx")
 }
 
 pub fn config_path() -> PathBuf {
-    app_data_dir().join("harmony.ron")
+    app_data_dir().join("harmonyx.ron")
+}
+
+pub fn legacy_harmony_config_path() -> PathBuf {
+    let base = UserDirs::new()
+        .and_then(|dirs| dirs.document_dir().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Harmony").join("harmony.ron")
 }
 
 pub fn cache_dir() -> PathBuf {
@@ -703,6 +726,28 @@ mod tests {
         assert!(outside.exists());
         assert!(cleanup_cached_file(&cache, &inside));
         assert!(!inside.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_migrate_from_legacy_harmony_config_path() {
+        let dir = unique_temp_dir("rebrand_migrate");
+        let legacy = dir.join("Harmony").join("harmony.ron");
+        let primary = dir.join("Harmonyx").join("harmonyx.ron");
+        let mut src = Config::default();
+        src.clips.push(ClipEntry {
+            id: 7,
+            name: "Airhorn".into(),
+            path: dir.join("airhorn.wav"),
+            hotkeys: vec!["Shift+A".into()],
+            ..ClipEntry::default()
+        });
+        src.save_to_path(&legacy).unwrap();
+
+        let loaded = Config::load_with_fallback(&primary, &legacy);
+        assert_eq!(loaded.clips.len(), 1);
+        assert_eq!(loaded.clips[0].name, "Airhorn");
+        assert!(primary.exists(), "migrated config should be written to new Harmonyx path");
         let _ = fs::remove_dir_all(&dir);
     }
 }
