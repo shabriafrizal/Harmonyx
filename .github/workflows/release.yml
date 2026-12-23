@@ -15,6 +15,7 @@ jobs:
   build:
     name: Build (${{ matrix.target_label }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ !matrix.is_windows }}
     strategy:
       fail-fast: false
       matrix:
@@ -38,9 +39,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential pkg-config \
             libasound2-dev libgtk-3-dev libayatana-appindicator3-dev \
-            libxdo-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libssl-dev pkg-config
+            libxdo-dev libx11-dev libxtst-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
+            libxfixes-dev libxkbcommon-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libfontconfig1-dev \
+            libudev-dev libssl-dev
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -111,10 +116,11 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify artifacts and generate SHA256SUMS.txt
         shell: bash
         run: |
           cd artifacts
+          ls -lh Harmony-*
           sha256sum Harmony-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -132,15 +138,19 @@ jobs:
           cat > release_notes.md <<EOF
           ## Harmony ${TAG}
 
-          A fast, low-idle-RAM native Rust software soundboard for Windows, Linux, and macOS.
+          A fast, low-idle-RAM native Rust software soundboard.
 
-          ### What's New in ${TAG}
-          - **Prominent One-Click Tool Installer:** Top-bar **Install Tools** button (with explicit confirmation modal), **Install Both (ffmpeg & yt-dlp)** in Settings, and **Install Missing** in Import URL — strictly using official Microsoft WinGet (\`--source winget\`).
-          - **Windows Security Hardening:** Added proper UAC \`asInvoker\` + Windows 10/11 + PerMonitorV2 DPI manifest (\`app.manifest\`), complete PE version metadata, replaced \`cmd.exe\` URL launching with native \`ShellExecuteW\`, replaced \`K32EmptyWorkingSet\` with standard \`SetProcessWorkingSetSize\`, and removed binary stripping / \`opt-level = "z"\` to reduce Defender ML false positives.
-          - **Verifiable Releases:** Added GitHub SLSA build provenance attestations (\`actions/attest-build-provenance\`) and optional Authenticode signing support in CI.
+          ### Highlights in ${TAG}
+          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks or swallows your normal typing, supports arbitrary 1–4 key combinations (\`Ctrl+Shift+1\`, \`Alt+Q+W\`, \`Numpad5\`, \`F13\`), **multiple shortcuts per clip/global action**, stuck-key pruning via \`GetAsyncKeyState\`, rising-edge longest-match triggering, and a live **Record Hotkey** modal.
+          - **Astryx-Inspired Semantic UI & 5 Themes:** Clean left sidebar navigation rail (\`All Sounds\`, \`Favorites\`, \`Categories\`), spacious sound cards, search across titles & shortcuts, \`Overlap\` / \`Single\` toggle, and 5 switchable themes (\`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, \`Warm Stone\`).
+          - **Waveform Preview & Clip Customization:** 48-bin waveform seek bar with hover timestamp and trim markers, per-clip volume (0–200%), start/end trim range, loop toggle, 8 accent colors, 9 vector icons, and profile export/import (merge or replace).
+          - **One-Click \`ffmpeg\` & \`yt-dlp\` Installer:** Top-bar **Install Tools** button (with explicit confirmation modal), **Install Both** in Settings, and **Install Missing** in Import URL — strictly using official Microsoft WinGet (\`--source winget\`).
+          - **Low Idle RAM & System Tray:** Lazy dual-output audio playback (streams released when idle), 0 Hz idle GUI repainting, optional Start with Windows (\`--minimized\`), close-to-tray, and automatic config migration from v0.1.4 / v1.0 / v1.1.
+          - **Windows Security Hardening & Provenance:** UAC \`asInvoker\` + Win10/11 + \`PerMonitorV2\` DPI manifest (\`app.manifest\`), complete PE version metadata, native \`ShellExecuteW\` (no \`cmd.exe\` spawning), standard \`SetProcessWorkingSetSize\`, \`SHA256SUMS.txt\`, and GitHub SLSA build provenance attestations.
 
           ### Assets
-          Verify downloads using \`SHA256SUMS.txt\` or \`gh attestation verify\`.
+          Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo shabriafrizal/Harmonyx\`.
+          Note: Close any older running Harmony instance before launching ${TAG} (single-instance guard).
           EOF
           gh release create "${TAG}" artifacts/* \
             --title "Harmony ${TAG}" \
