@@ -364,25 +364,38 @@ impl Config {
         true
     }
 
-    pub fn load_with_fallback(primary: &Path, legacy: &Path) -> Self {
+    pub fn load_with_fallback_checked(primary: &Path, legacy: &Path) -> (Self, Option<String>) {
         if primary.exists() {
-            return Self::load_from_path(primary);
+            return Self::load_from_path_checked(primary);
         }
         if legacy.exists() {
-            let cfg = Self::load_from_path(legacy);
-            let _ = cfg.save_to_path(primary);
-            return cfg;
+            let (cfg, warn) = Self::load_from_path_checked(legacy);
+            if warn.is_none() {
+                let _ = cfg.save_to_path(primary);
+            }
+            return (cfg, warn);
         }
-        Self::default()
+        (Self::default(), None)
     }
 
-    pub fn load_or_migrate() -> Self {
-        Self::load_with_fallback(&config_path(), &legacy_harmony_config_path())
+    #[cfg(test)]
+    pub fn load_with_fallback(primary: &Path, legacy: &Path) -> Self {
+        Self::load_with_fallback_checked(primary, legacy).0
     }
 
-    pub fn load_from_path(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+    pub fn load_or_migrate_with_warning() -> (Self, Option<String>) {
+        Self::load_with_fallback_checked(&config_path(), &legacy_harmony_config_path())
+    }
+
+    pub fn load_from_path_checked(path: &Path) -> (Self, Option<String>) {
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(err) => {
+                return (Self::default(), Some(format!("Could not read config: {err}")));
+            }
         };
         if let Ok(legacy) = ron::from_str::<LegacyConfig>(&text) {
             let mut cfg = Config {
@@ -403,7 +416,7 @@ impl Config {
                     ..ClipEntry::default()
                 });
             }
-            return cfg;
+            return (cfg, None);
         }
         if let Ok(mut cfg) = ron::from_str::<Config>(&text) {
             cfg.version = CONFIG_VERSION;
@@ -417,9 +430,23 @@ impl Config {
             if cfg.next_clip_id <= max_id {
                 cfg.next_clip_id = max_id + 1;
             }
-            return cfg;
+            return (cfg, None);
         }
-        Self::default()
+        let bak = path.with_extension("ron.bak");
+        let _ = fs::copy(path, &bak);
+        let bak_name = bak
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("harmonyx.ron.bak");
+        (
+            Self::default(),
+            Some(format!("Config was unreadable; backed up to {bak_name}")),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn load_from_path(path: &Path) -> Self {
+        Self::load_from_path_checked(path).0
     }
 
     pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
@@ -788,5 +815,21 @@ mod tests {
 
         assert!(cfg.reorder_clip(1, 2));
         assert_eq!(ids(&cfg), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_corrupt_config_creates_backup_and_warns() {
+        let dir = unique_temp_dir("corrupt_bak");
+        let path = dir.join("harmonyx.ron");
+        let bad = "{not valid ron!!";
+        fs::write(&path, bad).unwrap();
+
+        let (cfg, warn) = Config::load_from_path_checked(&path);
+        assert!(warn.is_some());
+        assert!(cfg.clips.is_empty());
+        let bak = path.with_extension("ron.bak");
+        assert!(bak.exists());
+        assert_eq!(fs::read_to_string(&bak).unwrap(), bad);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

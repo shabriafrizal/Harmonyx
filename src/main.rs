@@ -145,7 +145,7 @@ fn main() {
         return;
     }
 
-    let config = Config::load_or_migrate();
+    let (config, cfg_warn) = Config::load_or_migrate_with_warning();
     let start_hidden = start_minimized_arg || config.settings.start_minimized;
 
     let Ok(event_loop) = EventLoop::<AppUserEvent>::with_user_event().build() else {
@@ -174,6 +174,14 @@ fn main() {
     install_tray_handlers(proxy.clone());
     let tray_icon = build_tray_icon();
 
+    let mut startup_warns = Vec::new();
+    if let Some(w) = cfg_warn {
+        startup_warns.push(w);
+    }
+    if let Some(w) = hk_warn {
+        startup_warns.push(w);
+    }
+
     let mut app = HarmonyxApp::new(
         proxy,
         config,
@@ -183,7 +191,7 @@ fn main() {
         record_rx,
         tray_icon,
         start_hidden,
-        hk_warn,
+        startup_warns,
     );
     if start_hidden {
         startup::trim_working_set();

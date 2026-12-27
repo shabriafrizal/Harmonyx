@@ -350,9 +350,9 @@ impl WorkerState {
         if let Some(existing) = self.active_clips.remove(&clip_id) {
             existing.stop();
         }
+        self.last_error = None;
         match self.open_clip(&spec, offset, start_paused) {
             Ok(clip) => {
-                self.last_error = None;
                 self.active_clips.insert(clip_id, clip);
             }
             Err(err) => {
@@ -850,11 +850,6 @@ pub fn probe_audio_info(path: &Path) -> Result<AudioProbe, String> {
     let duration = Duration::from_secs_f64(frames as f64 / sample_rate as f64);
     let waveform = downsample_peaks(&chunk_peaks, WAVEFORM_BINS);
     Ok(AudioProbe { duration, waveform })
-}
-
-#[allow(dead_code)]
-pub fn probe_duration(path: &Path) -> Result<Duration, String> {
-    probe_audio_info(path).map(|p| p.duration)
 }
 
 pub fn clamp_seek_position(target: Duration, total: Duration) -> Duration {

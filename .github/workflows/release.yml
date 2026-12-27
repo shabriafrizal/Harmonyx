@@ -141,13 +141,11 @@ jobs:
           A fast, low-idle-RAM native Rust software soundboard.
 
           ### Highlights in ${TAG}
-          - **Harmonyx Rebrand & New Logo:** Rebranded binary, PE metadata, manifest, startup entry, config path (\`Documents/Harmonyx/harmonyx.ron\` with automatic migration from \`Documents/Harmony/harmony.ron\`), crisp cobalt-to-cyan waveform app/tray/EXE icon, and Yin-Yang README wordmark.
-          - **Drag-and-Drop Pad Reordering:** Replaced Move Up / Move Down buttons with live drag-and-drop directly on the sound pad grid (6-dot hover grip, floating glowing card, recessed drop slot, live neighbor shifting, and **Esc** to cancel).
-          - **Visual Waveform Trim Editor:** Interactive **Edit Sound** modal with emerald **START** / amber **END** draggable handles, hatched cut-off regions, Start/Length/End pills, sample-accurate trimmed **Preview** (\`skip_duration\` / \`take_duration\`), sub-second ruler ticks, and **Cancel / Apply** confirmation flow.
-          - **Zero-OpenGL Poppins UI (≤10 MB RAM target):** Pure-CPU \`winit\` + \`softbuffer\` + \`fontdue\` renderer with embedded **Poppins** fonts, pixel-exact centering, crisp vector icons, and floating Studio Audio Dock.
-          - **Non-Blocking Multi-Key Hotkeys (Windows Raw Input):** Passive \`RIDEV_INPUTSINK\` listener never blocks typing, supports 1–4 key combos, multiple shortcuts per clip/action, and live **Record Hotkey** modal.
-          - **Tray Quit & Single-Instance Wake:** Clean tray exit, \`menu_on_left_click(false)\`, **Quit Harmonyx** button in Settings, and second launch wakes/focuses the existing instance.
-          - **5 Switchable Themes, One-Click Tools & Security Hardening:** \`Neutral Dark\`, \`Neutral Light\`, \`Gothic\`, \`Matcha\`, \`Warm Stone\`, official WinGet installer for \`ffmpeg\`/\`yt-dlp\`, \`asInvoker\` manifest, \`SHA256SUMS.txt\`, and SLSA provenance.
+          - **Safety & Stability Fixes:** Fixed 8-byte alignment and size validation for Windows Raw Input \`RAWINPUT\` buffers, fixed multi-byte UTF-8 truncation panic in \`ffmpeg\`/\`yt-dlp\`/\`winget\` error snippets, clamped dropdown clipping boxes on small windows, and preserved corrupt config files as \`harmonyx.ron.bak\` with a warning toast instead of silently overwriting them.
+          - **Eliminated Playback CPU Busy-Loop:** Properly throttled animation redraws to ~15 FPS (66 ms) instead of spinning on every event loop iteration during playback or downloads.
+          - **Modal, Hotkey & Dialog Polish:** Blocked click/scroll-through behind modals and dropdowns, cancelled active hotkey recording when hiding to tray, kept Cancel semantics when pressing Enter on clip rename, fixed sidebar category overflow spacing, moved profile/tool OS file dialogs off the UI thread, and deferred Settings tool-path saves/rechecks until Enter, Re-check, focus leave, or modal close.
+          - **Audio Errors, Media Worker & Cache Hygiene:** Surfaced secondary output device errors instead of clearing them prematurely, replaced unbounded per-file import/backfill threads with a single sequential media worker, cleaned up orphaned cached \`.flac\` files on Replace import while protecting shared cached files on Delete, and removed dead/shadowed helpers.
+          - **Cross-Platform Hotkey Backend:** Non-Windows \`HotkeyService\` now warns on unsupported multi-key chords or unmapped keys and shuts down cleanly on \`Drop\`.
 
           ### Assets
           Verify downloads with \`SHA256SUMS.txt\` or \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`.

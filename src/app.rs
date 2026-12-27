@@ -2,7 +2,7 @@ use crate::audio::{
     format_duration, list_output_devices, probe_audio_info, AudioEngine, ClipPlaySpec, ClipStatus,
     PlaybackSnapshot,
 };
-use crate::canvas::{clip_icon_from_id, draw_icon, Canvas, ClipBox, FontEngine, Icon, Rect, CLIP_ICON_LIST};
+use crate::canvas::{clip_icon_from_id, draw_icon, Canvas, FontEngine, Icon, Rect, CLIP_ICON_LIST};
 use crate::config::{cache_dir, cleanup_cached_file, downloads_dir, ClipEntry, Config};
 use crate::hotkeys::{find_conflicts, format_winit_key, normalize_hotkey_spec, HotkeyService, RecordEvent};
 use crate::media::{
@@ -41,7 +41,17 @@ pub enum AppUserEvent {
 #[derive(Clone, Debug)]
 enum BackgroundEvent {
     FilesPicked(Vec<PathBuf>),
+    ProfileExportPath(PathBuf),
+    ProfileImportPath {
+        path: PathBuf,
+        replace: bool,
+    },
+    ToolPathPicked {
+        tool: ExternalTool,
+        path: PathBuf,
+    },
     ClipReady {
+        target_clip_id: Option<u64>,
         name: String,
         path: PathBuf,
         converted_path: Option<PathBuf>,
@@ -60,6 +70,23 @@ enum BackgroundEvent {
     Toast {
         message: String,
         is_error: bool,
+    },
+}
+
+enum MediaTask {
+    Backfill {
+        clip_id: u64,
+        name: String,
+        path: PathBuf,
+        converted_path: Option<PathBuf>,
+    },
+    Import {
+        job_id: u64,
+        name: String,
+        path: PathBuf,
+        native: bool,
+        ffmpeg_path: Option<String>,
+        cache_dir: PathBuf,
     },
 }
 
@@ -129,7 +156,6 @@ enum HitAction {
     RemoveClipHotkey(u64, usize),
     AddGlobalHotkey(bool),
     RemoveGlobalHotkey(bool, usize),
-    SeekClip(u64, f64),
     OpenUpdateUrl(String),
     DismissUpdate,
     DismissToast(usize),
@@ -277,6 +303,7 @@ pub struct HarmonyxApp {
     record_rx: Receiver<RecordEvent>,
     bg_tx: Sender<BackgroundEvent>,
     bg_rx: Receiver<BackgroundEvent>,
+    media_tx: Sender<MediaTask>,
     _tray_icon: Option<tray_icon::TrayIcon>,
     devices: Vec<String>,
     search_query: String,
@@ -320,6 +347,7 @@ pub struct HarmonyxApp {
     start_hidden: bool,
     initial_trim_done: bool,
     was_animating: bool,
+    next_anim_redraw: Option<Instant>,
     quit_requested: bool,
 }
 
@@ -334,11 +362,79 @@ impl HarmonyxApp {
         record_rx: Receiver<RecordEvent>,
         tray_icon: Option<tray_icon::TrayIcon>,
         start_hidden: bool,
-        hk_warn: Option<String>,
+        startup_warns: Vec<String>,
     ) -> Self {
         let theme_id = ThemeId::from_id(&config.settings.theme);
         let tokens = tokens_for(theme_id);
         let (bg_tx, bg_rx) = mpsc::channel();
+        let (media_tx, media_rx) = mpsc::channel::<MediaTask>();
+        let media_bg_tx = bg_tx.clone();
+        let media_proxy = proxy.clone();
+        let _ = std::thread::Builder::new()
+            .name("harmonyx-media".into())
+            .spawn(move || {
+                while let Ok(task) = media_rx.recv() {
+                    match task {
+                        MediaTask::Backfill {
+                            clip_id,
+                            name,
+                            path,
+                            converted_path,
+                        } => {
+                            let target = converted_path.as_deref().unwrap_or(&path);
+                            if let Ok(probe) = probe_audio_info(target) {
+                                let _ = media_bg_tx.send(BackgroundEvent::ClipReady {
+                                    target_clip_id: Some(clip_id),
+                                    name,
+                                    path,
+                                    converted_path,
+                                    duration_ms: probe.duration.as_millis() as u64,
+                                    waveform: probe.waveform,
+                                });
+                                let _ = media_proxy.send_event(AppUserEvent::Wake);
+                            }
+                        }
+                        MediaTask::Import {
+                            job_id,
+                            name,
+                            path,
+                            native,
+                            ffmpeg_path,
+                            cache_dir,
+                        } => {
+                            let res: Result<(Option<PathBuf>, u64, Vec<u8>), String> = (|| {
+                                let converted = if native {
+                                    None
+                                } else {
+                                    Some(convert_to_flac(&path, &cache_dir, ffmpeg_path.as_deref())?)
+                                };
+                                let probe = probe_audio_info(converted.as_deref().unwrap_or(&path))?;
+                                Ok((converted, probe.duration.as_millis() as u64, probe.waveform))
+                            })();
+                            match res {
+                                Ok((converted_path, duration_ms, waveform)) => {
+                                    let _ = media_bg_tx.send(BackgroundEvent::ClipReady {
+                                        target_clip_id: None,
+                                        name,
+                                        path,
+                                        converted_path,
+                                        duration_ms,
+                                        waveform,
+                                    });
+                                }
+                                Err(err) => {
+                                    let _ = media_bg_tx.send(BackgroundEvent::Toast {
+                                        message: err,
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                            let _ = media_bg_tx.send(BackgroundEvent::JobFinished(job_id));
+                            let _ = media_proxy.send_event(AppUserEvent::Wake);
+                        }
+                    }
+                }
+            });
         let ffmpeg_input = config.settings.ffmpeg_path.clone().unwrap_or_default();
         let ytdlp_input = config.settings.ytdlp_path.clone().unwrap_or_default();
         let devices = list_output_devices();
@@ -358,6 +454,7 @@ impl HarmonyxApp {
             record_rx,
             bg_tx,
             bg_rx,
+            media_tx,
             _tray_icon: tray_icon,
             devices,
             search_query: String::new(),
@@ -401,10 +498,11 @@ impl HarmonyxApp {
             start_hidden,
             initial_trim_done: false,
             was_animating: false,
+            next_anim_redraw: None,
             quit_requested: false,
         };
 
-        if let Some(w) = hk_warn {
+        for w in startup_warns {
             app.push_toast(w, true);
         }
         app.recheck_tools();
@@ -473,6 +571,12 @@ impl HarmonyxApp {
         self.dropdown = None;
         self.active_drag = None;
         self.pad_drag = None;
+        self.seek_drafts.clear();
+        if self.capture_target.take().is_some() {
+            self.capture_preview.clear();
+            self.hotkeys.cancel_recording();
+        }
+        self.next_anim_redraw = None;
         self.set_cursor(winit::window::CursorIcon::Default);
         self.surface = None;
         self.context = None;
@@ -588,29 +692,34 @@ impl HarmonyxApp {
         });
     }
 
+    fn cleanup_unreferenced_cache(&self, candidates: Vec<PathBuf>) {
+        let cdir = cache_dir();
+        for conv in candidates {
+            let still_used = self
+                .config
+                .clips
+                .iter()
+                .any(|c| c.converted_path.as_deref() == Some(conv.as_path()));
+            if !still_used {
+                cleanup_cached_file(&cdir, &conv);
+            }
+        }
+    }
+
     fn backfill_metadata(&mut self) {
-        let missing: Vec<(String, PathBuf, Option<PathBuf>)> = self
+        let missing: Vec<(u64, String, PathBuf, Option<PathBuf>)> = self
             .config
             .clips
             .iter()
             .filter(|c| c.duration_ms == 0 || c.waveform.is_empty())
-            .map(|c| (c.name.clone(), c.path.clone(), c.converted_path.clone()))
+            .map(|c| (c.id, c.name.clone(), c.path.clone(), c.converted_path.clone()))
             .collect();
-        for (name, path, converted) in missing {
-            let tx = self.bg_tx.clone();
-            let proxy = self.proxy.clone();
-            std::thread::spawn(move || {
-                let target = converted.as_deref().unwrap_or(&path);
-                if let Ok(probe) = probe_audio_info(target) {
-                    let _ = tx.send(BackgroundEvent::ClipReady {
-                        name,
-                        path,
-                        converted_path: converted,
-                        duration_ms: probe.duration.as_millis() as u64,
-                        waveform: probe.waveform,
-                    });
-                    let _ = proxy.send_event(AppUserEvent::Wake);
-                }
+        for (clip_id, name, path, converted_path) in missing {
+            let _ = self.media_tx.send(MediaTask::Backfill {
+                clip_id,
+                name,
+                path,
+                converted_path,
             });
         }
     }
@@ -640,6 +749,7 @@ impl HarmonyxApp {
 
     fn import_paths(&mut self, paths: Vec<PathBuf>) {
         let ff_opt = self.config.settings.ffmpeg_path.clone();
+        let cdir = cache_dir();
         for path in paths {
             if !path.is_file() {
                 continue;
@@ -655,39 +765,13 @@ impl HarmonyxApp {
             } else {
                 format!("Converting \"{name}\" with ffmpeg...")
             });
-            let tx = self.bg_tx.clone();
-            let proxy = self.proxy.clone();
-            let ff = ff_opt.clone();
-            let cdir = cache_dir();
-            std::thread::spawn(move || {
-                let res: Result<(Option<PathBuf>, u64, Vec<u8>), String> = (|| {
-                    let converted = if native {
-                        None
-                    } else {
-                        Some(convert_to_flac(&path, &cdir, ff.as_deref())?)
-                    };
-                    let probe = probe_audio_info(converted.as_deref().unwrap_or(&path))?;
-                    Ok((converted, probe.duration.as_millis() as u64, probe.waveform))
-                })();
-                match res {
-                    Ok((converted_path, duration_ms, waveform)) => {
-                        let _ = tx.send(BackgroundEvent::ClipReady {
-                            name,
-                            path,
-                            converted_path,
-                            duration_ms,
-                            waveform,
-                        });
-                    }
-                    Err(err) => {
-                        let _ = tx.send(BackgroundEvent::Toast {
-                            message: err,
-                            is_error: true,
-                        });
-                    }
-                }
-                let _ = tx.send(BackgroundEvent::JobFinished(job_id));
-                let _ = proxy.send_event(AppUserEvent::Wake);
+            let _ = self.media_tx.send(MediaTask::Import {
+                job_id,
+                name,
+                path,
+                native,
+                ffmpeg_path: ff_opt.clone(),
+                cache_dir: cdir.clone(),
             });
         }
     }
@@ -723,6 +807,7 @@ impl HarmonyxApp {
                         is_error: false,
                     });
                     let _ = tx.send(BackgroundEvent::ClipReady {
+                        target_clip_id: None,
                         name,
                         path,
                         converted_path: None,
@@ -758,14 +843,76 @@ impl HarmonyxApp {
             dirty = true;
             match evt {
                 BackgroundEvent::FilesPicked(p) => picked.extend(p),
+                BackgroundEvent::ProfileExportPath(p) => {
+                    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Profile");
+                    match self.config.export_profile(&p, name) {
+                        Ok(()) => self.push_toast("Profile exported.".into(), false),
+                        Err(e) => self.push_toast(format!("Export failed: {e}"), true),
+                    }
+                }
+                BackgroundEvent::ProfileImportPath { path, replace } => {
+                    let old_cached: Vec<PathBuf> = if replace {
+                        self.config
+                            .clips
+                            .iter()
+                            .filter_map(|c| c.converted_path.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if replace {
+                        self.engine.stop_all();
+                        self.edit_clip_id = None;
+                        self.edit_backup = None;
+                    }
+                    match self.config.import_profile(&path, replace) {
+                        Ok(r) => {
+                            if replace {
+                                self.cleanup_unreferenced_cache(old_cached);
+                            }
+                            self.sync_bridge_clips();
+                            self.sync_hotkeys();
+                            self.save_config();
+                            self.backfill_metadata();
+                            let msg = if r.missing_files > 0 {
+                                format!("Imported {} ({} missing).", r.imported_clips, r.missing_files)
+                            } else {
+                                format!("Imported {} clip(s).", r.imported_clips)
+                            };
+                            self.push_toast(msg, r.missing_files > 0);
+                        }
+                        Err(e) => self.push_toast(e, true),
+                    }
+                }
+                BackgroundEvent::ToolPathPicked { tool, path } => {
+                    let s = path.display().to_string();
+                    match tool {
+                        ExternalTool::Ffmpeg => {
+                            self.ffmpeg_input = s.clone();
+                            self.config.settings.ffmpeg_path = Some(s);
+                        }
+                        ExternalTool::Ytdlp => {
+                            self.ytdlp_input = s.clone();
+                            self.config.settings.ytdlp_path = Some(s);
+                        }
+                    }
+                    self.recheck_tools();
+                    self.save_config();
+                }
                 BackgroundEvent::ClipReady {
+                    target_clip_id,
                     name,
                     path,
                     converted_path,
                     duration_ms,
                     waveform,
                 } => {
-                    if let Some(ex) = self.config.clips.iter_mut().find(|c| c.path == path) {
+                    let existing = if let Some(cid) = target_clip_id {
+                        self.config.clips.iter_mut().find(|c| c.id == cid)
+                    } else {
+                        self.config.clips.iter_mut().find(|c| c.path == path)
+                    };
+                    if let Some(ex) = existing {
                         if ex.duration_ms == 0 && duration_ms > 0 {
                             ex.duration_ms = duration_ms;
                             config_dirty = true;
@@ -778,7 +925,7 @@ impl HarmonyxApp {
                             ex.waveform = waveform;
                             config_dirty = true;
                         }
-                    } else {
+                    } else if target_clip_id.is_none() {
                         let id = self.config.allocate_id();
                         self.config.clips.push(ClipEntry {
                             id,
@@ -1074,12 +1221,6 @@ impl HarmonyxApp {
                     self.sync_hotkeys();
                 }
             }
-            HitAction::SeekClip(id, secs) => {
-                if let Some(c) = self.config.clips.iter().find(|c| c.id == id) {
-                    self.engine
-                        .seek(id, spec_for_clip(c), Duration::from_secs_f64(secs));
-                }
-            }
             HitAction::OpenUpdateUrl(url) => {
                 if let Err(e) = open_release_url(&url) {
                     self.push_toast(e, true);
@@ -1092,6 +1233,9 @@ impl HarmonyxApp {
                 }
             }
             HitAction::CloseModal => {
+                if self.show_settings_modal {
+                    self.sync_tool_inputs_to_config();
+                }
                 if let Some(orig) = self.edit_backup.take() {
                     if let Some(c) = self.config.clips.iter_mut().find(|cl| cl.id == orig.id) {
                         *c = orig.clone();
@@ -1133,7 +1277,10 @@ impl HarmonyxApp {
                 self.show_install_modal = false;
                 self.start_tools_install(tools);
             }
-            HitAction::RecheckTools => self.recheck_tools(),
+            HitAction::RecheckTools => {
+                self.sync_tool_inputs_to_config();
+                self.recheck_tools();
+            }
             HitAction::ToggleStartWithWindows => {
                 self.config.settings.start_with_windows = !self.config.settings.start_with_windows;
                 if let Err(e) = startup::set_startup_enabled(
@@ -1162,62 +1309,43 @@ impl HarmonyxApp {
             }
             HitAction::CheckUpdatesNow => self.start_update_check(true),
             HitAction::ExportProfile => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_title("Export Harmonyx Profile")
-                    .add_filter("Harmonyx Profile", &["ron"])
-                    .set_file_name("harmonyx-profile.ron")
-                    .save_file()
-                {
-                    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Profile");
-                    match self.config.export_profile(&p, name) {
-                        Ok(()) => self.push_toast("Profile exported.".into(), false),
-                        Err(e) => self.push_toast(format!("Export failed: {e}"), true),
+                let tx = self.bg_tx.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Export Harmonyx Profile")
+                        .add_filter("Harmonyx Profile", &["ron"])
+                        .set_file_name("harmonyx-profile.ron")
+                        .save_file()
+                    {
+                        let _ = tx.send(BackgroundEvent::ProfileExportPath(p));
+                        let _ = proxy.send_event(AppUserEvent::Wake);
                     }
-                }
+                });
             }
             HitAction::ImportProfile(replace) => {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_title(if replace { "Import (Replace)" } else { "Import (Merge)" })
-                    .add_filter("Harmonyx Profile", &["ron"])
-                    .pick_file()
-                {
-                    if replace {
-                        self.engine.stop_all();
-                        self.edit_clip_id = None;
+                let tx = self.bg_tx.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title(if replace { "Import (Replace)" } else { "Import (Merge)" })
+                        .add_filter("Harmonyx Profile", &["ron"])
+                        .pick_file()
+                    {
+                        let _ = tx.send(BackgroundEvent::ProfileImportPath { path: p, replace });
+                        let _ = proxy.send_event(AppUserEvent::Wake);
                     }
-                    match self.config.import_profile(&p, replace) {
-                        Ok(r) => {
-                            self.sync_bridge_clips();
-                            self.sync_hotkeys();
-                            self.save_config();
-                            self.backfill_metadata();
-                            let msg = if r.missing_files > 0 {
-                                format!("Imported {} ({} missing).", r.imported_clips, r.missing_files)
-                            } else {
-                                format!("Imported {} clip(s).", r.imported_clips)
-                            };
-                            self.push_toast(msg, r.missing_files > 0);
-                        }
-                        Err(e) => self.push_toast(e, true),
-                    }
-                }
+                });
             }
             HitAction::BrowseTool(tool) => {
-                if let Some(p) = rfd::FileDialog::new().pick_file() {
-                    let s = p.display().to_string();
-                    match tool {
-                        ExternalTool::Ffmpeg => {
-                            self.ffmpeg_input = s.clone();
-                            self.config.settings.ffmpeg_path = Some(s);
-                        }
-                        ExternalTool::Ytdlp => {
-                            self.ytdlp_input = s.clone();
-                            self.config.settings.ytdlp_path = Some(s);
-                        }
+                let tx = self.bg_tx.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                        let _ = tx.send(BackgroundEvent::ToolPathPicked { tool, path: p });
+                        let _ = proxy.send_event(AppUserEvent::Wake);
                     }
-                    self.recheck_tools();
-                    self.save_config();
-                }
+                });
             }
             HitAction::ResetTrim(id) => {
                 if let Some(c) = self.config.clips.iter_mut().find(|c| c.id == id) {
@@ -1264,7 +1392,7 @@ impl HarmonyxApp {
                 if let Some(i) = self.config.clips.iter().position(|c| c.id == id) {
                     let removed = self.config.clips.remove(i);
                     if let Some(conv) = removed.converted_path {
-                        cleanup_cached_file(&cache_dir(), &conv);
+                        self.cleanup_unreferenced_cache(vec![conv]);
                     }
                     self.sync_bridge_clips();
                     self.sync_hotkeys();
@@ -1272,7 +1400,12 @@ impl HarmonyxApp {
                 }
             }
             HitAction::FocusTextField(f) => {
+                let leaving_tool = matches!(self.focused_field, TextField::FfmpegPath | TextField::YtdlpPath)
+                    && self.focused_field != f;
                 self.focused_field = f;
+                if leaving_tool {
+                    self.sync_tool_inputs_to_config();
+                }
             }
             HitAction::QuitApp => {
                 self.quit_requested = true;
@@ -1391,10 +1524,15 @@ impl HarmonyxApp {
 
     fn sync_tool_inputs_to_config(&mut self) {
         let ff = self.ffmpeg_input.trim();
-        self.config.settings.ffmpeg_path = if ff.is_empty() { None } else { Some(ff.to_string()) };
+        let new_ff = if ff.is_empty() { None } else { Some(ff.to_string()) };
         let yt = self.ytdlp_input.trim();
-        self.config.settings.ytdlp_path = if yt.is_empty() { None } else { Some(yt.to_string()) };
-        self.save_config();
+        let new_yt = if yt.is_empty() { None } else { Some(yt.to_string()) };
+        if self.config.settings.ffmpeg_path != new_ff || self.config.settings.ytdlp_path != new_yt {
+            self.config.settings.ffmpeg_path = new_ff;
+            self.config.settings.ytdlp_path = new_yt;
+            self.recheck_tools();
+            self.save_config();
+        }
     }
 
     fn render(&mut self) {
@@ -1523,7 +1661,7 @@ impl HarmonyxApp {
         y += 22.0;
 
         let cats = self.config.all_categories();
-        let cat_limit_y = area.bottom() - 182.0;
+        let cat_limit_y = area.bottom() - 210.0;
         for cat in &cats {
             if y + 32.0 > cat_limit_y {
                 break;
@@ -1975,10 +2113,7 @@ impl HarmonyxApp {
         self.fonts.draw_text_centered_y(c, rect.right() - 14.0 - tw, wf_r.cy(), &time_str, 11.0, false, if playing { t.text_primary } else { t.text_secondary });
 
         if interactive {
-            let click_secs = (((self.mouse_x - wf_r.x) / wf_r.w.max(1.0)).clamp(0.0, 1.0) as f64 * total_secs)
-                .clamp(trim_s_secs, trim_e_secs);
             self.slider_zones.push((DragKind::Seek(clip.id, total_secs), wf_r, wf_r));
-            self.hits.push(HitZone { rect: wf_r, action: HitAction::SeekClip(clip.id, click_secs) });
         }
 
         // Row 3: Hotkey keycap pills + Loop / Edit icons
@@ -2149,6 +2284,9 @@ impl HarmonyxApp {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_modal_shell(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, mw: f32, mh: f32, title: &str, t: &ThemeTokens) -> Rect {
+        // Clear hit/slider zones from underlying UI so clicks never leak behind modals.
+        self.hits.clear();
+        self.slider_zones.clear();
         c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 155));
         let card = Rect::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh);
         c.fill_rounded_rect(card, 14.0, t.bg_surface);
@@ -2178,6 +2316,8 @@ impl HarmonyxApp {
     }
 
     fn render_capture_modal(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
+        self.hits.clear();
+        self.slider_zones.clear();
         let card = Rect::new((w - 420.0) * 0.5, (h - 200.0) * 0.5, 420.0, 200.0);
         c.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 165));
         c.fill_rounded_rect(card, 14.0, t.bg_surface);
@@ -2584,6 +2724,8 @@ impl HarmonyxApp {
 
     fn render_dropdown(&mut self, c: &mut Canvas<'_>, w: f32, h: f32, t: &ThemeTokens) {
         let Some((kind, anchor)) = self.dropdown.clone() else { return; };
+        self.hits.clear();
+        self.slider_zones.clear();
         let items: Vec<(String, HitAction, bool)> = match &kind {
             DropdownKind::PrimaryDevice => {
                 let mut v = vec![("Default".to_string(), HitAction::SelectPrimaryDevice(None), self.config.primary_device.is_none())];
@@ -2627,7 +2769,7 @@ impl HarmonyxApp {
         c.stroke_rounded_rect(menu, 10.0, 1.0, t.border_strong);
 
         let prev = c.clip;
-        c.clip = ClipBox { x0: menu.x as i32, y0: menu.y as i32, x1: menu.right() as i32, y1: menu.bottom() as i32 };
+        c.clip = prev.intersect(menu);
         for (i, (label, action, sel)) in items.into_iter().enumerate() {
             let r = Rect::new(menu.x + 5.0, menu.y + 5.0 + i as f32 * row_h, menu.w - 10.0, row_h - 2.0);
             if r.y >= menu.bottom() {
@@ -2760,6 +2902,9 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.has_modal_open() || self.dropdown.is_some() {
+                    return;
+                }
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y * 44.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
@@ -2835,7 +2980,8 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                 }
 
                 // Ctrl+K focuses search
-                if self.modifiers.control_key()
+                if !self.has_modal_open()
+                    && self.modifiers.control_key()
                     && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("k"))
                 {
                     self.focused_field = TextField::Search;
@@ -2851,9 +2997,6 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                         let clean = clip_txt.replace(['\r', '\n'], "");
                         if let Some(buf) = self.active_text_mut() {
                             buf.push_str(&clean);
-                        }
-                        if matches!(self.focused_field, TextField::FfmpegPath | TextField::YtdlpPath) {
-                            self.sync_tool_inputs_to_config();
                         }
                         self.request_redraw();
                     }
@@ -2886,9 +3029,6 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                         if let Some(buf) = self.active_text_mut() {
                             buf.pop();
                         }
-                        if matches!(self.focused_field, TextField::FfmpegPath | TextField::YtdlpPath) {
-                            self.sync_tool_inputs_to_config();
-                        }
                         self.request_redraw();
                     }
                     Key::Named(NamedKey::Enter) => {
@@ -2908,7 +3048,10 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                                 self.start_url_download(u);
                             }
                             TextField::EditClipName(_) => {
-                                self.save_config();
+                                self.focused_field = TextField::None;
+                            }
+                            TextField::FfmpegPath | TextField::YtdlpPath => {
+                                self.sync_tool_inputs_to_config();
                                 self.focused_field = TextField::None;
                             }
                             _ => {}
@@ -2922,9 +3065,6 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
                                     for ch in txt.chars().filter(|c| !c.is_control()) {
                                         buf.push(ch);
                                     }
-                                }
-                                if matches!(self.focused_field, TextField::FfmpegPath | TextField::YtdlpPath) {
-                                    self.sync_tool_inputs_to_config();
                                 }
                                 self.request_redraw();
                             }
@@ -2958,13 +3098,27 @@ impl ApplicationHandler<AppUserEvent> for HarmonyxApp {
             self.request_redraw();
         }
         let snap = self.engine.snapshot();
+        let now = Instant::now();
+        let toast_due = self.toasts.iter().map(|t| t.expires_at).min();
         if self.window.is_some() && (snap.any_playing || !self.jobs.is_empty()) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(66)));
-            self.request_redraw();
-        } else if let Some(soonest) = self.toasts.iter().map(|t| t.expires_at).min() {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(soonest));
+            let target = match self.next_anim_redraw {
+                Some(t) if now < t => t,
+                _ => {
+                    self.request_redraw();
+                    let next = now + Duration::from_millis(66);
+                    self.next_anim_redraw = Some(next);
+                    next
+                }
+            };
+            let wake_at = toast_due.map_or(target, |td| target.min(td));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
         } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            self.next_anim_redraw = None;
+            if let Some(soonest) = toast_due {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(soonest));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
         }
     }
 }

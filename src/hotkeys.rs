@@ -472,11 +472,12 @@ mod platform {
             WM_INPUT => {
                 let mut size: u32 = 0;
                 let header_size = size_of::<RAWINPUTHEADER>() as u32;
+                let min_kb_size = size_of::<RAWINPUTHEADER>() + size_of::<RAWKEYBOARD>();
                 GetRawInputData(lparam as HRAWINPUT, RID_INPUT, null_mut(), &mut size, header_size);
-                if size > 0 && size as usize <= 128 {
-                    let mut buf = [0u8; 128];
+                if size as usize >= min_kb_size && size as usize <= 128 {
+                    let mut buf = [0u64; 16];
                     let read = GetRawInputData(lparam as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, header_size);
-                    if read != u32::MAX && read as usize >= header_size as usize {
+                    if read != u32::MAX && read as usize >= min_kb_size {
                         let raw = &*(buf.as_ptr().cast::<RAWINPUT>());
                         if raw.header.dwType == RIM_TYPEKEYBOARD {
                             let kb = &raw.data.keyboard;
@@ -703,24 +704,30 @@ mod platform {
                     map.clear();
                     for (chord, action) in collect_bindings(config) {
                         let mut mods = Modifiers::empty();
-                        let mut non_mod = None;
+                        let mut non_mods: Vec<KeyToken> = Vec::new();
                         for &k in &chord.keys {
                             match k {
                                 KeyToken::Ctrl => mods |= Modifiers::CONTROL,
                                 KeyToken::Alt => mods |= Modifiers::ALT,
                                 KeyToken::Shift => mods |= Modifiers::SHIFT,
                                 KeyToken::Super => mods |= Modifiers::SUPER,
-                                other => non_mod = key_to_code(other),
+                                other => non_mods.push(other),
                             }
                         }
-                        if let Some(code) = non_mod {
-                            let hk = HotKey::new(if mods.is_empty() { None } else { Some(mods) }, code);
-                            if mgr.register(hk).is_ok() {
-                                map.insert(hk.id(), action);
-                                reg.push(hk);
-                            } else {
-                                warnings.push(format!("Could not register {}", chord.format_chord()));
-                            }
+                        if non_mods.len() != 1 {
+                            warnings.push(format!("Unsupported multi-key chord on this OS: {}", chord.format_chord()));
+                            continue;
+                        }
+                        let Some(code) = key_to_code(non_mods[0]) else {
+                            warnings.push(format!("Unsupported key on this OS: {}", chord.format_chord()));
+                            continue;
+                        };
+                        let hk = HotKey::new(if mods.is_empty() { None } else { Some(mods) }, code);
+                        if mgr.register(hk).is_ok() {
+                            map.insert(hk.id(), action);
+                            reg.push(hk);
+                        } else {
+                            warnings.push(format!("Could not register {}", chord.format_chord()));
                         }
                     }
                 }
@@ -732,6 +739,10 @@ mod platform {
         pub fn cancel_recording(&self) {}
         pub fn uses_raw_input(&self) -> bool { false }
         pub fn shutdown(&self) { self.shutdown.store(true, Ordering::Relaxed); }
+    }
+
+    impl Drop for HotkeyService {
+        fn drop(&mut self) { self.shutdown(); }
     }
 }
 
@@ -805,5 +816,13 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].0, "Ctrl+S");
         assert_eq!(conflicts[0].1, vec![HotkeyAction::StopAll, HotkeyAction::PlayClip(1)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_rawinput_buffer_alignment_and_size() {
+        use windows_sys::Win32::UI::Input::RAWINPUT;
+        assert!(std::mem::align_of::<RAWINPUT>() <= std::mem::align_of::<u64>());
+        assert!(std::mem::size_of::<RAWINPUT>() <= std::mem::size_of::<[u64; 16]>());
     }
 }

@@ -289,8 +289,9 @@ fn snippet(bytes: &[u8]) -> String {
     let trimmed = text.trim();
     let last_lines: Vec<&str> = trimmed.lines().rev().take(4).collect();
     let joined: String = last_lines.into_iter().rev().collect::<Vec<_>>().join(" | ");
-    if joined.len() > 240 {
-        format!("{}...", &joined[..240])
+    if joined.chars().count() > 240 {
+        let head: String = joined.chars().take(240).collect();
+        format!("{head}...")
     } else {
         joined
     }
@@ -473,5 +474,18 @@ mod tests {
         assert_eq!(missing, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_snippet_truncates_multibyte_utf8_without_panicking() {
+        let accented = "é".repeat(300);
+        let out_a = snippet(accented.as_bytes());
+        assert!(out_a.ends_with("..."));
+        assert_eq!(out_a.chars().count(), 240 + 3);
+
+        let emoji = "🎵".repeat(300);
+        let out_e = snippet(emoji.as_bytes());
+        assert!(out_e.ends_with("..."));
+        assert_eq!(out_e.chars().count(), 240 + 3);
     }
 }

@@ -44,18 +44,6 @@ pub fn set_startup_enabled(enabled: bool, start_minimized: bool) -> Result<(), S
     Ok(())
 }
 
-#[cfg(windows)]
-#[allow(dead_code)]
-pub fn is_startup_enabled() -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
-    use winreg::RegKey;
-
-    RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey(RUN_KEY_PATH)
-        .and_then(|k| k.get_value::<String, _>(RUN_VALUE_NAME))
-        .is_ok()
-}
-
 /// Hints Windows to page out unused working-set memory when hidden to the tray.
 #[cfg(windows)]
 pub fn trim_working_set() {
@@ -68,12 +56,6 @@ pub fn trim_working_set() {
 #[cfg(not(windows))]
 pub fn set_startup_enabled(_enabled: bool, _start_minimized: bool) -> Result<(), String> {
     Err("Windows startup toggle is only supported on Windows.".into())
-}
-
-#[cfg(not(windows))]
-#[allow(dead_code)]
-pub fn is_startup_enabled() -> bool {
-    false
 }
 
 #[cfg(not(windows))]
